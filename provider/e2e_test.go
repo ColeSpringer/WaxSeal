@@ -32,9 +32,9 @@ import (
 // These manual e2e tests require Chromium and network access. Unless WAXSEAL_URL
 // names an external daemon, each test starts a fresh daemon and browser session.
 // All video IDs are freely licensed: Big Buck Bunny and Tears of Steel under
-// Creative Commons (Blender Foundation); the NASA clip is U.S.-government public
-// domain. The long videos run well past the status-2 preview cap, so a capped
-// stream shows as a truncation.
+// Creative Commons (Blender Foundation), the Art Track under CC-BY 4.0; the NASA
+// clip is U.S.-government public domain. The long videos run well past the
+// status-2 preview cap, so a capped stream shows as a truncation.
 const (
 	bbbVideoID      = "aqz-KE-bpKQ" // Big Buck Bunny (Blender, CC-BY), approximately 635 seconds
 	bbbURL          = "https://www.youtube.com/watch?v=" + bbbVideoID
@@ -42,7 +42,8 @@ const (
 	tearsURL        = "https://www.youtube.com/watch?v=" + tearsVideoID
 	shortVideoID    = "1UaBgr_sq9A" // NASA: 60 Years in 60 Seconds (public domain), approximately 60 seconds
 	shortURL        = "https://www.youtube.com/watch?v=" + shortVideoID
-	fullLengthFloor = 8 << 20 // safely beyond a status-2 preview of a long video
+	artTrackVideoID = "qapK8Gx6ZTo" // Carefree (Kevin MacLeod, CC-BY 4.0), an Art Track: YouTube's generated upload of a release
+	fullLengthFloor = 8 << 20       // safely beyond a status-2 preview of a long video
 
 	clientWebContext = "WEB_CONTEXT" // info.Client when the attested player-context path is used
 	clientWeb        = "WEB"         // info.Client for the plain WEB chain
@@ -643,15 +644,8 @@ func TestPlayerContextFieldsHTTP(t *testing.T) {
 		}
 
 		// WaxTap reads the audio role from xtags, falls back to the default flag,
-		// and selects by the result. It gets this context from memory, so its
-		// verdict is on the entries checked above, not a second fetch.
-		yt := youtube.New(youtube.Config{PlayerContextProvider: potoken.PlayerContextProviderFunc(
-			func(context.Context, string) (potoken.PlayerContext, error) { return pc, nil })})
-		ext, err := yt.ExtractWebContext(ctx, id)
-		if err != nil {
-			t.Fatalf("WaxTap rejected the context: %v", err)
-		}
-		formats := ext.Video().Formats
+		// and selects by the result.
+		formats := waxtapVideo(t, ctx, id, pc).Formats
 		originals := make(map[string]int)
 		for i, f := range formats {
 			track := ""
@@ -678,6 +672,38 @@ func TestPlayerContextFieldsHTTP(t *testing.T) {
 		t.Logf("multitrack %s: %d entries over %d tracks, %d state default; WaxTap ranks %v as the original and selects itag %d",
 			id, len(pc.AudioFormats), len(tracks), defaults, originals, formats[idx].Itag)
 	})
+
+	// WaxTap tags an Art Track from its generated description, so the
+	// description must arrive whole: the copyright and release lines come last.
+	t.Run("arttrack", func(t *testing.T) {
+		pc, err := p.ProvidePlayerContext(ctx, artTrackVideoID)
+		if err != nil {
+			t.Fatalf("ProvidePlayerContext(%s): %v", artTrackVideoID, err)
+		}
+		m := waxtapVideo(t, ctx, artTrackVideoID, pc).Music
+		if m == nil {
+			t.Fatalf("WaxTap read no Art Track from the description %q", pc.Description)
+		}
+		if m.Copyright == "" || m.ReleaseDate.IsZero() {
+			t.Errorf("copyright %q, release date %v: the description's last lines did not arrive", m.Copyright, m.ReleaseDate)
+		}
+		t.Logf("arttrack %s: title=%q artists=%q album=%q released=%s copyright=%q",
+			artTrackVideoID, m.Title, m.Artists, m.Album, m.ReleaseDate.Format(time.DateOnly), m.Copyright)
+	})
+}
+
+// waxtapVideo runs WaxTap's WEB-context extraction over pc, served from
+// memory, so its verdict is on the context the caller checked, not a second
+// fetch.
+func waxtapVideo(t *testing.T, ctx context.Context, id string, pc potoken.PlayerContext) *youtube.Video {
+	t.Helper()
+	yt := youtube.New(youtube.Config{PlayerContextProvider: potoken.PlayerContextProviderFunc(
+		func(context.Context, string) (potoken.PlayerContext, error) { return pc, nil })})
+	ext, err := yt.ExtractWebContext(ctx, id)
+	if err != nil {
+		t.Fatalf("WaxTap rejected the context: %v", err)
+	}
+	return ext.Video()
 }
 
 // checkFormats runs the checks every context's audio_formats must pass and
