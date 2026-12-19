@@ -7,11 +7,10 @@ token, player-context, or session request.
 ## Startup
 
 The daemon opens its port at once but serves nothing until its warm-up ends:
-it attests one tenant, caches a GVS token, and runs a full-length streaming
-proof, typically within ten seconds (the healthcheck allows two minutes). The
-first token or context request may wait up to 12 seconds more behind the
-mint-separation gate (see
-[`/player-context`](api.md#get-post-player-context)).
+it attests one tenant, caches a token, and runs a full-length streaming proof,
+typically within ten seconds (the healthcheck allows two minutes). A session
+YouTube refuses at the proof is replaced with a fresh identity there and then
+(see [`/player-context`](api.md#get-post-player-context)).
 
 A warm-up that YouTube refuses, or that cannot reach it, is logged and does not
 stop the daemon. It serves, launching a session for a request that needs one
@@ -39,9 +38,9 @@ and requests refused inside a launch cool-down are not use, and cached tokens
 are still served while the browser is closed.
 
 The request that next needs the browser launches Chromium and attests a
-session: about 4 seconds for a token, and about 20 for a context, which also
-waits for the streaming proof and the mint-separation gate. The session is a
-new identity, and it drops the tokens cached under the old one.
+session: about 4 seconds for a token, and about 8 for a context or a stream
+token, which also wait for the streaming proof. The session is a new identity,
+and it drops the tokens cached under the old one.
 
 What that costs depends on the consumer. A context or a session export recycles
 a session older than `--streaming-max-age` (45 minutes by default) anyway, so

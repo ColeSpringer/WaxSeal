@@ -79,11 +79,9 @@ func newServerCmd() *cobra.Command {
 			"that need a session are answered with a Retry-After, and the launch is\n" +
 			"retried in the background until one attests. A browser that cannot set a\n" +
 			"session up twice running, or a session that cannot mint, does stop it.\n\n" +
-			"Three settings are read from the environment only:\n" +
-			"  WAXSEAL_MINT_SEPARATION  spacing kept between a token mint and a context\n" +
-			"                           establishment; a positive Go duration, default 12s\n" +
-			"  WAXSEAL_CHROME_BIN       the Chromium binary, for every command\n" +
-			"  WAXSEAL_UA_HINTS         client-hint source, real (default) or synthetic",
+			"Two settings are read from the environment only:\n" +
+			"  WAXSEAL_CHROME_BIN  the Chromium binary, for every command\n" +
+			"  WAXSEAL_UA_HINTS    client-hint source, real (default) or synthetic",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runServer(cmd, &o) },
 	}
@@ -275,24 +273,16 @@ func resolveIdleTimeout(cmd *cobra.Command, o *serverOpts, logger *slog.Logger) 
 	return d, err
 }
 
-// resolveMintSeparation reads WAXSEAL_MINT_SEPARATION, which has no flag, the
-// way the duration flags are read: blank keeps the default, anything else is a
-// positive Go duration or a usage error, decided before the socket binds.
-func resolveMintSeparation(logger *slog.Logger) (time.Duration, error) {
-	raw := strings.TrimSpace(os.Getenv(minter.MintSeparationEnv))
-	d, err := minter.ParseMintSeparation(raw)
-	if err != nil {
-		return 0, &usageError{msg: err.Error()}
+// retiredMintSeparationEnv spaced token mints and served contexts apart until
+// stream tokens came from the browser's own player, which needs no spacing.
+const retiredMintSeparationEnv = "WAXSEAL_MINT_SEPARATION"
+
+// warnRetiredEnv says so when a deployment still sets a variable the daemon no
+// longer reads, so the setting does not look like it took effect.
+func warnRetiredEnv(logger *slog.Logger) {
+	if strings.TrimSpace(os.Getenv(retiredMintSeparationEnv)) != "" {
+		logger.Warn(retiredMintSeparationEnv + " is set but no longer used; the daemon keeps no mint separation, so remove it")
 	}
-	switch {
-	case raw == "":
-		logger.Info("mint-separation set", "value", d, "source", "default")
-	case d > minter.MintSeparationWarn:
-		logger.Warn(minter.MintSeparationEnv+" is large; values near the request budget make first contexts time out", "value", d)
-	default:
-		logger.Info("mint-separation set", "value", d, "source", minter.MintSeparationEnv)
-	}
-	return d, nil
 }
 
 // keySource names the four places one piece of key material can come from: a
@@ -642,10 +632,7 @@ func runServer(cmd *cobra.Command, o *serverOpts) error {
 	if err != nil {
 		return failStartup(logger, err)
 	}
-	mintSeparation, err := resolveMintSeparation(logger)
-	if err != nil {
-		return failStartup(logger, err)
-	}
+	warnRetiredEnv(logger)
 	idleTimeout, err := resolveIdleTimeout(cmd, o, logger)
 	if err != nil {
 		return failStartup(logger, err)
@@ -720,7 +707,6 @@ func runServer(cmd *cobra.Command, o *serverOpts) error {
 		Logger:          logger,
 		StreamingMaxAge: streamingMaxAge,
 		ReportDebounce:  reportDebounce,
-		MintSeparation:  mintSeparation,
 		IdleTimeout:     idleTimeout,
 		MetricsPublic:   o.metricsPublic,
 		MetricsKey:      metricsKey,

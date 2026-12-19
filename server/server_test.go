@@ -447,7 +447,7 @@ func TestRoutesMethodMatching(t *testing.T) {
 
 func TestMethodNotAllowedBeforeAuth(t *testing.T) {
 	s := &Server{
-		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0, 0),
+		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0),
 		log:     slog.New(slog.DiscardHandler),
 	}
 	r := httptest.NewRequest(http.MethodGet, "/get_pot", nil) // no API key
@@ -477,7 +477,7 @@ func TestMethodNotAllowedBeforeAuth(t *testing.T) {
 // lookup, and /ping reports no-session without launching one.
 func TestHeadGate(t *testing.T) {
 	s := &Server{
-		tenants: minter.NewTenants(nil, "", nil, browser.Options{}, 0, 0, 0), // keyless, no browser
+		tenants: minter.NewTenants(nil, "", nil, browser.Options{}, 0, 0), // keyless, no browser
 		log:     slog.New(slog.DiscardHandler),
 	}
 	mux := s.routes()
@@ -602,7 +602,7 @@ func TestNotFoundJSONEnvelope(t *testing.T) {
 
 	// Unknown paths on keyed daemons return 404 without an auth challenge.
 	keyed := &Server{
-		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0, 0),
+		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0),
 		log:     slog.New(slog.DiscardHandler),
 	}
 	r = httptest.NewRequest(http.MethodGet, "/nope", nil) // no API key
@@ -638,7 +638,7 @@ func TestNotFoundJSONEnvelope(t *testing.T) {
 
 func TestTenantUnauthorizedCode(t *testing.T) {
 	s := &Server{
-		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0, 0),
+		tenants: minter.NewTenants(nil, "", map[string]string{"GOODKEY": "alice"}, browser.Options{}, 0, 0),
 		log:     slog.New(slog.DiscardHandler),
 	}
 	r := httptest.NewRequest(http.MethodPost, "/get_pot", nil)
@@ -698,7 +698,7 @@ func TestDecodeErrMsg(t *testing.T) {
 // live session is needed because the decoder runs right after auth.
 func postKeyed(path, body string) *httptest.ResponseRecorder {
 	s := &Server{
-		tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0),
+		tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0),
 		log:     slog.New(slog.DiscardHandler),
 	}
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -797,7 +797,7 @@ func (r *stallAfterReader) Read(p []byte) (int, error) {
 
 func TestTrailingStallReportsTheTimeout(t *testing.T) {
 	s := &Server{
-		tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0),
+		tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0),
 		log:     slog.New(slog.DiscardHandler),
 	}
 	r := httptest.NewRequest(http.MethodPost, "/report", &stallAfterReader{body: `{"session_generation":1}`})
@@ -947,7 +947,11 @@ type fakePlayerSession struct {
 	// request parked inside the minter, which is the only way to hold the page
 	// lock the way a real in-flight request does.
 	pcGate func(ctx context.Context)
-	closed atomic.Bool
+	// poToken, when set, is the token a context carries, with the video's ID
+	// appended so two videos' tokens differ. pcCalls counts the contexts asked for.
+	poToken string
+	pcCalls atomic.Int64
+	closed  atomic.Bool
 }
 
 func (f *fakePlayerSession) Mint(ctx context.Context, _ string) (browser.MintResult, error) {
@@ -960,7 +964,8 @@ func (f *fakePlayerSession) Mint(ctx context.Context, _ string) (browser.MintRes
 	}
 	return browser.MintResult{Kind: "integrity", Lifetime: 3600, ExpiresAt: f.mintExpiresAt}, nil
 }
-func (f *fakePlayerSession) PlayerContext(ctx context.Context, _ string) (browser.PlayerContext, error) {
+func (f *fakePlayerSession) PlayerContext(ctx context.Context, videoID string) (browser.PlayerContext, error) {
+	f.pcCalls.Add(1)
 	if f.pcGate != nil {
 		f.pcGate(ctx)
 	}
@@ -971,9 +976,14 @@ func (f *fakePlayerSession) PlayerContext(ctx context.Context, _ string) (browse
 	if f.pcErr != nil {
 		return browser.PlayerContext{}, f.pcErr
 	}
+	token := ""
+	if f.poToken != "" {
+		token = f.poToken + videoID
+	}
 	return browser.PlayerContext{
 		PlayabilityStatus:     "OK",
 		ServerAbrStreamingURL: f.abrURL,
+		POToken:               token,
 		VisitorData:           f.vd,
 		ChannelID:             "UCfake",
 		Description:           "a fake description",
@@ -1018,7 +1028,7 @@ func liveServer(t *testing.T, keys map[string]string, sessions map[string]*fakeP
 // behind one tenant, such as to age a cool-down without sleeping through it.
 func liveServerMinter(t *testing.T, keys map[string]string, sessions map[string]*fakePlayerSession) (*Server, map[string]*minter.Minter) {
 	t.Helper()
-	tn := minter.NewTenants(nil, "v", keys, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", keys, browser.Options{}, 0, 0)
 	minters := make(map[string]*minter.Minter, len(sessions))
 	for key, sess := range sessions {
 		m, err := tn.InjectSessionForTest(context.Background(), key, sess)
@@ -1100,7 +1110,7 @@ func aggregateCounter(t *testing.T, s *Server, name string) float64 {
 // and counts the recycle in /metrics. The deadline is forced into the past.
 func TestPlayerContextRecyclesStaleStreamingSession(t *testing.T) {
 	ctx := context.Background()
-	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0)
 	m, err := tn.InjectSessionForTest(ctx, "K", &fakePlayerSession{abrURL: "https://r/ok", vd: "vd"})
 	if err != nil {
 		t.Fatalf("inject: %v", err)
@@ -1131,7 +1141,7 @@ func TestPlayerContextRecyclesStaleStreamingSession(t *testing.T) {
 // /metrics as cache_evictions; the minter's own tests cover the eviction.
 func TestMetricsSurfacesCacheEvictions(t *testing.T) {
 	ctx := context.Background()
-	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0)
 	m, err := tn.InjectSessionForTest(ctx, "K", &fakePlayerSession{abrURL: "https://r/ok", vd: "vd"})
 	if err != nil {
 		t.Fatalf("inject: %v", err)
@@ -1520,7 +1530,7 @@ func TestPingReason(t *testing.T) {
 			}
 
 			// No session yet: benign no-session.
-			noSess := &Server{tenants: minter.NewTenants(nil, "", tc.keys, browser.Options{}, 0, 0, 0), log: slog.New(slog.DiscardHandler)}
+			noSess := &Server{tenants: minter.NewTenants(nil, "", tc.keys, browser.Options{}, 0, 0), log: slog.New(slog.DiscardHandler)}
 			if resp := ping(noSess); resp["ok"] != false || resp["reason"] != "no-session" {
 				t.Errorf("no-session: ok=%v reason=%v, want false/no-session", resp["ok"], resp["reason"])
 			}
@@ -1661,7 +1671,7 @@ func TestPingStrict(t *testing.T) {
 		return liveServer(t, keys, map[string]*fakePlayerSession{"K": {abrURL: "https://r/x", vd: "vd", pingErr: probeErr}})
 	}
 	newNoSession := func() *Server {
-		return &Server{tenants: minter.NewTenants(nil, "", keys, browser.Options{}, 0, 0, 0), log: slog.New(slog.DiscardHandler)}
+		return &Server{tenants: minter.NewTenants(nil, "", keys, browser.Options{}, 0, 0), log: slog.New(slog.DiscardHandler)}
 	}
 
 	// With ?strict=true only a real probe failure flips to 503.
@@ -1936,7 +1946,7 @@ func TestHandleReportLive(t *testing.T) {
 
 func TestHandleReportValidation(t *testing.T) {
 	newSrv := func() *Server {
-		return &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0), log: slog.New(slog.DiscardHandler)}
+		return &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0), log: slog.New(slog.DiscardHandler)}
 	}
 	t.Run("no auth is 401", func(t *testing.T) {
 		s := newSrv()
@@ -1987,7 +1997,7 @@ func TestHandleReportValidation(t *testing.T) {
 
 func TestHandleReportNoSessionReflectsResult(t *testing.T) {
 	// A report for an unwarmed tenant is returned as not accepted.
-	s := &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0), log: slog.New(slog.DiscardHandler)}
+	s := &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0), log: slog.New(slog.DiscardHandler)}
 	r := httptest.NewRequest(http.MethodPost, "/report", strings.NewReader(`{"session_generation":1,"reason":"cap"}`))
 	r.Header.Set("X-API-Key", "K")
 	w := httptest.NewRecorder()
@@ -2139,7 +2149,7 @@ func TestGetPotDecodeMessages(t *testing.T) {
 }
 
 func TestPlayerContextEmptyBodyReportsMissingVideoID(t *testing.T) {
-	s := &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0), log: slog.New(slog.DiscardHandler)}
+	s := &Server{tenants: minter.NewTenants(nil, "", map[string]string{"K": "alice"}, browser.Options{}, 0, 0), log: slog.New(slog.DiscardHandler)}
 	r := httptest.NewRequest(http.MethodPost, "/player-context", strings.NewReader("")) // empty body, no query
 	r.Header.Set("X-API-Key", "K")
 	w := httptest.NewRecorder()
@@ -2681,10 +2691,150 @@ func TestPlayerContextLiveBroadcastMaps422AndCaches(t *testing.T) {
 	}
 }
 
+// getPot posts one /get_pot request for the tenant keyed "K".
+func getPot(s *Server, binding, scope string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, "/get_pot", strings.NewReader(`{"content_binding":"`+binding+`","scope":"`+scope+`"}`))
+	r.Header.Set("X-API-Key", "K")
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	return w
+}
+
+// bypass_cache asks for a token the cache did not answer: a consumer whose
+// stream token was rejected must not be handed the same one back.
+func TestGetPotBypassCachePlaysTheVideoAgain(t *testing.T) {
+	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "vd", poToken: "page-"}
+	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+	post := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/get_pot", strings.NewReader(body))
+		r.Header.Set("X-API-Key", "K")
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		return w
+	}
+	const cached, bypass = `{"content_binding":"R6MlUcmOul8","scope":"gvs","bypass_cache":false}`,
+		`{"content_binding":"R6MlUcmOul8","scope":"gvs","bypass_cache":true}`
+
+	decodeToken(t, post(cached))
+	if got := post(cached).Header().Get("X-POT-Cache"); got != "hit" {
+		t.Fatalf("repeat request: X-POT-Cache = %q, want hit", got)
+	}
+	w := post(bypass)
+	if got := decodeToken(t, w); got != "page-R6MlUcmOul8" {
+		t.Errorf("token = %q, want the player's for that video", got)
+	}
+	if got := w.Header().Get("X-POT-Cache"); got != "miss" {
+		t.Errorf("bypass request: X-POT-Cache = %q, want miss", got)
+	}
+	if got := sess.pcCalls.Load(); got != 2 {
+		t.Errorf("the page played %d contexts, want 2: the first request's and the bypass's", got)
+	}
+}
+
+// decodeToken reads the token of a 200 /get_pot response.
+func decodeToken(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s, want 200", w.Code, w.Body)
+	}
+	var resp TokenResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	return resp.POToken
+}
+
+// A context carries the token the browser's player streamed it with, and a
+// stream-token request finds that same token: by the video, or by the
+// context's visitor data from a consumer of the older contract.
+func TestPlayerContextTokenAnswersTheStreamTokenRequest(t *testing.T) {
+	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "CgtWRC12aXNpdG9yKIA%3D", poToken: "page-"}
+	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+
+	w := playerContextReq(s, "aqz-KE-bpKQ")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+	}
+	var pc struct {
+		POToken string `json:"po_token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if pc.POToken != "page-aqz-KE-bpKQ" {
+		t.Fatalf("po_token = %q, want the player's token", pc.POToken)
+	}
+
+	for _, binding := range []string{"aqz-KE-bpKQ", sess.vd} {
+		w := getPot(s, binding, "gvs")
+		if got := decodeToken(t, w); got != pc.POToken {
+			t.Errorf("gvs token for %q = %q, want the context's %q", binding, got, pc.POToken)
+		}
+		if got := w.Header().Get("X-POT-Cache"); got != "hit" {
+			t.Errorf("gvs token for %q: X-POT-Cache = %q, want hit", binding, got)
+		}
+	}
+	if got := sess.pcCalls.Load(); got != 1 {
+		t.Errorf("the page played %d contexts, want 1", got)
+	}
+}
+
+// A stream token for a video no context was served for comes from the page
+// playing it, once.
+func TestGetPotVideoBoundStreamTokenPlaysTheVideo(t *testing.T) {
+	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "vd", poToken: "page-"}
+	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+
+	w := getPot(s, "R6MlUcmOul8", "gvs")
+	if got := decodeToken(t, w); got != "page-R6MlUcmOul8" {
+		t.Errorf("token = %q, want the player's for that video", got)
+	}
+	if got := w.Header().Get("X-POT-Cache"); got != "miss" {
+		t.Errorf("first request: X-POT-Cache = %q, want miss", got)
+	}
+	if got := getPot(s, "R6MlUcmOul8", "gvs").Header().Get("X-POT-Cache"); got != "hit" {
+		t.Errorf("repeat request: X-POT-Cache = %q, want hit", got)
+	}
+	// The other scopes keep the daemon's own minter.
+	for _, scope := range []string{"player", "pot"} {
+		if got := decodeToken(t, getPot(s, "R6MlUcmOul8", scope)); got == "page-R6MlUcmOul8" {
+			t.Errorf("scope %q returned the player's token, want the daemon's own", scope)
+		}
+	}
+	if got := sess.pcCalls.Load(); got != 1 {
+		t.Errorf("the page played %d contexts, want 1", got)
+	}
+}
+
+// A video the page cannot play has no stream token, and the request says so
+// the way /player-context does.
+func TestGetPotStreamTokenForAnUnplayableVideoMaps422(t *testing.T) {
+	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "vd",
+		pcErr: &browser.UnplayableError{Status: "ERROR", Detail: "Video unavailable"}}
+	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+
+	w := getPot(s, "aaaaaaaaaaa", "gvs")
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, body = %s, want 422", w.Code, w.Body)
+	}
+	if got := decodeCode(t, w.Body.Bytes()); got != CodeVideoUnavailable {
+		t.Errorf("code = %q, want %q", got, CodeVideoUnavailable)
+	}
+	var env struct {
+		Details string `json:"details"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Details != "ERROR" {
+		t.Errorf("details = %q, want the playability status", env.Details)
+	}
+}
+
 // The browser pool's relaunch backoff reaches the mint path too, and its wait is
 // the caller's.
 func TestGetPotBackoffCarriesRetryAfter(t *testing.T) {
-	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0)
 	if _, err := tn.FailLaunchForTest("K", &browser.RelaunchBackoffError{Wait: 9 * time.Second, Streak: 3}); err != nil {
 		t.Fatalf("FailLaunchForTest: %v", err)
 	}
@@ -3145,7 +3295,7 @@ var errRefusedLaunch = errors.New("waxseal: ytcfg visitor_data not available bef
 // what a daemon that failed its warm-up serves from.
 func refusedServer(t *testing.T) *Server {
 	t.Helper()
-	tn := minter.NewTenants(nil, "v", keyedOnly, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", keyedOnly, browser.Options{}, 0, 0)
 	if _, err := tn.FailLaunchForTest("K", errRefusedLaunch); err != nil {
 		t.Fatalf("FailLaunchForTest: %v", err)
 	}
@@ -3263,7 +3413,7 @@ func TestPingReportsRefusedLaunch(t *testing.T) {
 // to clear a verdict built on it. It is a benign no-session that names the
 // cause.
 func TestPingKeepsALocalLaunchFaultBenign(t *testing.T) {
-	tn := minter.NewTenants(nil, "v", keyedOnly, browser.Options{}, 0, 0, 0)
+	tn := minter.NewTenants(nil, "v", keyedOnly, browser.Options{}, 0, 0)
 	fault := fmt.Errorf("waxseal: new page: target closed: %w", browser.ErrLocalFault)
 	if _, err := tn.FailLaunchForTest("K", fault); err != nil {
 		t.Fatalf("FailLaunchForTest: %v", err)

@@ -21,7 +21,7 @@ type genOpts struct {
 
 func bindGenerateFlags(cmd *cobra.Command, g *genOpts) {
 	f := cmd.Flags()
-	f.StringVarP(&g.contentBinding, "content-binding", "c", "", "binding to mint (video_id for player, visitor_data for gvs)")
+	f.StringVarP(&g.contentBinding, "content-binding", "c", "", "binding to mint (a video_id, or visitor_data)")
 	f.StringVar(&g.video, "video", browser.DefaultVideo, "landing video for the browser session")
 	f.BoolVar(&g.headful, "headful", false, "run headful (needs a display/Xvfb)")
 	f.BoolVarP(&g.verbose, "verbose", "v", false, "verbose logging to stderr")

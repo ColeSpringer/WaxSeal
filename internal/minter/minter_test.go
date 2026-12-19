@@ -123,14 +123,10 @@ func (f *fakeSession) LastProof() (browser.FullLengthProbe, time.Time) {
 }
 func (f *fakeSession) Close() { f.closed.Store(true) }
 
-// newBareMinter builds a browserless Minter with the mint-to-establishment
-// separation off; a test that measures it sets mintSeparation before its first
-// call. The attestation pre-mint still runs, so several tests count one more
-// mint than the requests they make.
+// newBareMinter builds a browserless Minter. The attestation pre-mint still
+// runs, so several tests count one more mint than the requests they make.
 func newBareMinter(streamingMaxAge, reportDebounce time.Duration) *Minter {
-	m := NewMinter("v", browser.Options{}, streamingMaxAge, reportDebounce, 0)
-	m.mintSeparation = 0
-	return m
+	return NewMinter("v", browser.Options{}, streamingMaxAge, reportDebounce)
 }
 
 // newTestMinter returns a Minter whose launcher records each created session and
@@ -2434,7 +2430,7 @@ func TestMetricsSnapshotNullEncoding(t *testing.T) {
 // TestCounterKeysAligned keeps counterValues and lifetimeCounterKeys in sync.
 // Per-tenant metrics and the redacted aggregate both rely on that shared key set.
 func TestCounterKeysAligned(t *testing.T) {
-	m := NewMinter("v", browser.Options{}, 0, 0, 0)
+	m := NewMinter("v", browser.Options{}, 0, 0)
 	cv := m.counterValues()
 	if len(cv) != len(lifetimeCounterKeys) {
 		t.Errorf("counterValues has %d keys, lifetimeCounterKeys has %d", len(cv), len(lifetimeCounterKeys))
@@ -2578,13 +2574,13 @@ func TestMinterReportDebounceConfigurable(t *testing.T) {
 
 // NewMinter falls back to the default debounce when given a non-positive window.
 func TestMinterReportDebounceDefaultsWhenUnset(t *testing.T) {
-	if m := NewMinter("v", browser.Options{}, 0, 0, 0); m.reportDebounce != DefaultReportDebounce {
+	if m := NewMinter("v", browser.Options{}, 0, 0); m.reportDebounce != DefaultReportDebounce {
 		t.Errorf("reportDebounce = %v, want default %v", m.reportDebounce, DefaultReportDebounce)
 	}
-	if m := NewMinter("v", browser.Options{}, 0, -time.Second, 0); m.reportDebounce != DefaultReportDebounce {
+	if m := NewMinter("v", browser.Options{}, 0, -time.Second); m.reportDebounce != DefaultReportDebounce {
 		t.Errorf("reportDebounce (negative) = %v, want default %v", m.reportDebounce, DefaultReportDebounce)
 	}
-	if m := NewMinter("v", browser.Options{}, 0, 90*time.Second, 0); m.reportDebounce != 90*time.Second {
+	if m := NewMinter("v", browser.Options{}, 0, 90*time.Second); m.reportDebounce != 90*time.Second {
 		t.Errorf("reportDebounce = %v, want 90s", m.reportDebounce)
 	}
 }
@@ -2669,12 +2665,6 @@ func TestEnsurePremintsGVSToken(t *testing.T) {
 		if r, ok := m.cacheGet(cacheKey("pot", "vd")); !ok || r.Token != "pre-vd" {
 			t.Errorf("cache[pot|vd] = (%q, ok=%v), want the pre-minted token", r.Token, ok)
 		}
-		m.mu.Lock()
-		lastMint := m.lastMintAt
-		m.mu.Unlock()
-		if lastMint.IsZero() {
-			t.Error("lastMintAt is zero after a successful pre-mint")
-		}
 		if got := m.metrics.Mints.Load(); got != 1 {
 			t.Errorf("mints metric = %d, want 1 (the pre-mint counts like any mint)", got)
 		}
@@ -2736,12 +2726,6 @@ func TestEnsurePremintFailureStillPublishes(t *testing.T) {
 	}
 	if got := m.metrics.MintFailures.Load(); got != 1 {
 		t.Errorf("mint_failures = %d, want 1 (the pre-mint attempt)", got)
-	}
-	m.mu.Lock()
-	lastMint := m.lastMintAt
-	m.mu.Unlock()
-	if !lastMint.IsZero() {
-		t.Error("lastMintAt is set after a failed pre-mint, want zero")
 	}
 	if r, cached, err := m.Mint(ctx, "gvs", "vd"); err != nil || cached || r.Token != "later" {
 		t.Errorf("gvs/vd after a failed pre-mint = (%q, cached=%v, %v), want a fresh mint", r.Token, cached, err)
@@ -2808,205 +2792,6 @@ func TestMintCacheMissCountedOnlyOnGenuineMiss(t *testing.T) {
 	}
 	if got := m2.metrics.CacheMisses.Load(); got != 1 {
 		t.Errorf("cache_misses = %d, want 1", got)
-	}
-}
-
-// A context establishment waits out the window since the last in-page mint, and
-// a mint older than the window does not hold it back.
-func TestPlayerContextWaitsForMintSeparation(t *testing.T) {
-	ctx := context.Background()
-
-	held, _, _, _ := newTestMinterFull(okMint, nil)
-	if err := held.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	held.mintSeparation = 50 * time.Millisecond
-	// Measure from the anchor the gate reads, not from a stopwatch started later:
-	// the gate waits exactly the window from its anchor, so a later start reads
-	// as a short wait and flakes on a slow runner under the race detector.
-	anchor := time.Now()
-	held.mu.Lock()
-	held.lastMintAt = anchor
-	held.mu.Unlock()
-
-	if _, _, err := held.PlayerContext(ctx, "vid"); err != nil {
-		t.Fatalf("player-context: %v", err)
-	}
-	if elapsed := time.Since(anchor); elapsed < 50*time.Millisecond {
-		t.Errorf("player-context returned %v after the mint, want at least the 50ms separation", elapsed)
-	}
-	if got := held.metrics.SeparationWaits.Load(); got != 1 {
-		t.Errorf("separation_waits = %d, want 1", got)
-	}
-
-	// A five second window with a ten second old mint and proof: no wait. The
-	// first call proves the session, so the second one reads the marks below
-	// rather than a proof it just performed.
-	free, _, _, _ := newTestMinterFull(okMint, nil)
-	if err := free.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	if _, _, err := free.PlayerContext(ctx, "vid"); err != nil {
-		t.Fatalf("first player-context: %v", err)
-	}
-	free.mintSeparation = 5 * time.Second
-	free.mu.Lock()
-	free.lastMintAt = time.Now().Add(-10 * time.Second)
-	free.lastProofAt = time.Now().Add(-10 * time.Second)
-	free.mu.Unlock()
-
-	start := time.Now()
-	if _, _, err := free.PlayerContext(ctx, "vid"); err != nil {
-		t.Fatalf("player-context: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("player-context took %v, want no wait for a mint older than the window", elapsed)
-	}
-	if got := free.metrics.SeparationWaits.Load(); got != 0 {
-		t.Errorf("separation_waits = %d, want 0 (the mint was already outside the window)", got)
-	}
-}
-
-// The same spacing applies the other way round: a mint waits out the window
-// since the last establishment.
-func TestMintWaitsAfterEstablishment(t *testing.T) {
-	ctx := context.Background()
-
-	held, _, _, _ := newTestMinter(okMint)
-	if err := held.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	held.mintSeparation = 50 * time.Millisecond
-	anchor := time.Now()
-	held.mu.Lock()
-	held.lastEstablishAt = anchor
-	held.mu.Unlock()
-
-	if _, cached, err := held.Mint(ctx, "player", "vid"); err != nil || cached {
-		t.Fatalf("mint: cached=%v err=%v, want a fresh mint", cached, err)
-	}
-	if elapsed := time.Since(anchor); elapsed < 50*time.Millisecond {
-		t.Errorf("mint returned %v after the establishment, want at least the 50ms separation", elapsed)
-	}
-	if got := held.metrics.SeparationWaits.Load(); got != 1 {
-		t.Errorf("separation_waits = %d, want 1", got)
-	}
-
-	free, _, _, _ := newTestMinter(okMint)
-	if err := free.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	free.mintSeparation = 5 * time.Second
-	free.mu.Lock()
-	free.lastEstablishAt = time.Now().Add(-10 * time.Second)
-	free.mu.Unlock()
-
-	start := time.Now()
-	if _, cached, err := free.Mint(ctx, "player", "vid"); err != nil || cached {
-		t.Fatalf("mint: cached=%v err=%v, want a fresh mint", cached, err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("mint took %v, want no wait for an establishment older than the window", elapsed)
-	}
-	if got := free.metrics.SeparationWaits.Load(); got != 0 {
-		t.Errorf("separation_waits = %d, want 0 (the establishment was already outside the window)", got)
-	}
-}
-
-// A failed sess.PlayerContext attempt still arms the mint gate: it touched the
-// page, so a following cache-miss mint waits out the separation window as it
-// would after a successful context.
-func TestFailedPlayerContextArmsMintGate(t *testing.T) {
-	ctx := context.Background()
-	failing := errors.New("player-context failed")
-	m, _, _, _ := newTestMinterFull(okMint, func(string) (browser.PlayerContext, error) {
-		return browser.PlayerContext{}, failing
-	})
-	// mintSeparation stays 0 through the failing call so its own waits do not
-	// slow the test; only the effect on a later mint is under test.
-	if _, _, err := m.PlayerContext(ctx, "vid"); err == nil {
-		t.Fatal("player-context = nil error, want the configured failure")
-	}
-	// The attempt set the anchor itself, so the stopwatch is read back from it.
-	m.mu.Lock()
-	armedAt := m.lastEstablishAt
-	m.mu.Unlock()
-	if armedAt.IsZero() {
-		t.Fatal("the failed player-context attempt left lastEstablishAt zero, so nothing armed the mint gate")
-	}
-	m.mintSeparation = 50 * time.Millisecond
-
-	if _, cached, err := m.Mint(ctx, "player", "vid2"); err != nil || cached {
-		t.Fatalf("mint: cached=%v err=%v, want a fresh mint", cached, err)
-	}
-	if elapsed := time.Since(armedAt); elapsed < 50*time.Millisecond {
-		t.Errorf("mint returned %v after the failed player-context attempt, want at least the 50ms separation", elapsed)
-	}
-	if got := m.metrics.SeparationWaits.Load(); got != 1 {
-		t.Errorf("separation_waits = %d, want 1", got)
-	}
-}
-
-// A caller that goes away during a separation wait gets the context error, and
-// neither the establishment nor the mint it was waiting for happens.
-func TestSeparationWaitHonoursContext(t *testing.T) {
-	var pcCalls, mintCalls int64
-	countingMint := func(string) (browser.MintResult, error) {
-		atomic.AddInt64(&mintCalls, 1)
-		return browser.MintResult{Kind: "integrity", Token: "t", Lifetime: 3600}, nil
-	}
-
-	// The establishment side.
-	pcSide, _, _, _ := newTestMinterFull(countingMint, func(string) (browser.PlayerContext, error) {
-		atomic.AddInt64(&pcCalls, 1)
-		return browser.PlayerContext{ServerAbrStreamingURL: "https://r/ok", VisitorData: "vd"}, nil
-	})
-	if err := pcSide.Warm(context.Background()); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	pcSide.mintSeparation = time.Minute
-	pcSide.mu.Lock()
-	pcSide.lastMintAt = time.Now()
-	pcSide.mu.Unlock()
-	afterWarm := atomic.LoadInt64(&mintCalls)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
-	if _, _, err := pcSide.PlayerContext(ctx, "vid"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("player-context err = %v, want context.Canceled", err)
-	}
-	if got := atomic.LoadInt64(&pcCalls); got != 0 {
-		t.Errorf("session player-context calls = %d, want 0 (the wait was abandoned)", got)
-	}
-	if got := atomic.LoadInt64(&mintCalls); got != afterWarm {
-		t.Errorf("fake mints = %d, want %d (no mint during an abandoned wait)", got, afterWarm)
-	}
-
-	// The mint side.
-	atomic.StoreInt64(&mintCalls, 0)
-	mintSide, _, _, _ := newTestMinter(countingMint)
-	if err := mintSide.Warm(context.Background()); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	mintSide.mintSeparation = time.Minute
-	mintSide.mu.Lock()
-	mintSide.lastEstablishAt = time.Now()
-	mintSide.mu.Unlock()
-	afterWarm = atomic.LoadInt64(&mintCalls)
-
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel2()
-	}()
-	if _, _, err := mintSide.Mint(ctx2, "player", "vid"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("mint err = %v, want context.Canceled", err)
-	}
-	if got := atomic.LoadInt64(&mintCalls); got != afterWarm {
-		t.Errorf("fake mints = %d, want %d (no mint during an abandoned wait)", got, afterWarm)
 	}
 }
 
@@ -3077,105 +2862,6 @@ func TestSelfTestPrewarmsBothVisitorDataScopes(t *testing.T) {
 	})
 }
 
-// resetMintSeparationWarnOnces clears the process-wide once-guards on
-// mintSeparationFromEnv's warnings, so a test sees a warning fire even when an
-// earlier test already triggered it.
-func resetMintSeparationWarnOnces() {
-	mintSeparationUnparseableOnce = sync.Once{}
-	mintSeparationLargeOnce = sync.Once{}
-}
-
-// WAXSEAL_MINT_SEPARATION overrides the default; anything but a positive
-// duration keeps it. A value past MintSeparationWarn is accepted with a
-// warning, since a wait that long risks the per-request budget. Each subtest
-// resets the once-guards so it sees what a process's first tenant would.
-func TestMintSeparationOverride(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		env      string
-		want     time.Duration
-		wantWarn string // substring the warn log must contain; "" means don't check
-	}{
-		{"unset", "", DefaultMintSeparation, ""},
-		{"valid", "3s", 3 * time.Second, ""},
-		{"valid sub-second", "250ms", 250 * time.Millisecond, ""},
-		{"unparseable", "soon", DefaultMintSeparation, ""},
-		{"bare number", "12", DefaultMintSeparation, ""},
-		{"zero", "0s", DefaultMintSeparation, ""},
-		{"negative", "-5s", DefaultMintSeparation, ""},
-		{"large", "90s", 90 * time.Second, "make first contexts time out"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(MintSeparationEnv, tc.env)
-			resetMintSeparationWarnOnces()
-			var logs bytes.Buffer
-			log := slog.New(slog.NewTextHandler(&logs, nil))
-			got := NewMinter("v", browser.Options{Logger: log}, 0, 0, 0).mintSeparation
-			if got != tc.want {
-				t.Errorf("%s=%q gave mintSeparation %v, want %v", MintSeparationEnv, tc.env, got, tc.want)
-			}
-			if tc.wantWarn != "" && !strings.Contains(logs.String(), tc.wantWarn) {
-				t.Errorf("%s=%q logged %q, want a warning containing %q", MintSeparationEnv, tc.env, logs.String(), tc.wantWarn)
-			}
-		})
-	}
-}
-
-// The unparseable-value and large-value warnings each log at most once per
-// process: a fleet of tenants that share one bad WAXSEAL_MINT_SEPARATION must not
-// repeat the identical warning once per tenant constructor.
-func TestMintSeparationWarnOncePerProcess(t *testing.T) {
-	t.Setenv(MintSeparationEnv, "90s")
-	resetMintSeparationWarnOnces()
-	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, nil))
-
-	NewMinter("v1", browser.Options{Logger: log}, 0, 0, 0)
-	NewMinter("v2", browser.Options{Logger: log}, 0, 0, 0)
-	NewMinter("v3", browser.Options{Logger: log}, 0, 0, 0)
-
-	if got := strings.Count(logs.String(), "make first contexts time out"); got != 1 {
-		t.Errorf("large-value warning logged %d times across three tenant constructors, want 1", got)
-	}
-}
-
-// A positive mintSeparation passed to NewMinter (as server.Config.MintSeparation
-// reaches it) overrides WAXSEAL_MINT_SEPARATION without reading it, so a value
-// the server command already parsed and warned about draws no second warning
-// per tenant; a non-positive one keeps the env-derived value and its warnings.
-func TestMintSeparationConstructorOverride(t *testing.T) {
-	t.Setenv(MintSeparationEnv, "3s")
-	resetMintSeparationWarnOnces()
-
-	overridden := NewMinter("v", browser.Options{}, 0, 0, 20*time.Second)
-	if overridden.mintSeparation != 20*time.Second {
-		t.Errorf("mintSeparation = %v, want the constructor override 20s", overridden.mintSeparation)
-	}
-
-	fallback := NewMinter("v", browser.Options{}, 0, 0, 0)
-	if fallback.mintSeparation != 3*time.Second {
-		t.Errorf("mintSeparation = %v, want the env-derived 3s when the constructor value is non-positive", fallback.mintSeparation)
-	}
-
-	// Each value draws a warning on the env path, which proves the buffer would
-	// catch one from the override.
-	for _, env := range []string{"soon", "90s"} {
-		t.Setenv(MintSeparationEnv, env)
-		resetMintSeparationWarnOnces()
-		var logs bytes.Buffer
-		log := slog.New(slog.NewTextHandler(&logs, nil))
-
-		NewMinter("v", browser.Options{Logger: log}, 0, 0, 20*time.Second)
-		if logs.Len() != 0 {
-			t.Errorf("%s=%q with a constructor override logged %q, want nothing", MintSeparationEnv, env, logs.String())
-		}
-		NewMinter("v", browser.Options{Logger: log}, 0, 0, 0)
-		if !strings.Contains(logs.String(), MintSeparationEnv) {
-			t.Errorf("%s=%q without an override logged %q, want its warning", MintSeparationEnv, env, logs.String())
-		}
-	}
-}
-
 // The daemon proves full-length streaming once per browser session before it
 // hands out any context, so a consumer's context is never the session's first
 // establishment. The proof does not repeat on later requests.
@@ -3211,12 +2897,6 @@ func TestPlayerContextProvesBeforeFirstContext(t *testing.T) {
 	}
 	if got := launches.Load(); got != 1 {
 		t.Errorf("launches = %d, want 1", got)
-	}
-	m.mu.Lock()
-	lastEstablish := m.lastEstablishAt
-	m.mu.Unlock()
-	if lastEstablish.IsZero() {
-		t.Error("lastEstablishAt is zero after the proof; the mint gate would not see it")
 	}
 	if got := m.metrics.UnprovenRejections.Load(); got != 0 {
 		t.Errorf("unproven_rejections = %d, want 0", got)
@@ -3278,82 +2958,14 @@ func TestPlayerContextRefusesWhenProofFails(t *testing.T) {
 	}
 }
 
-// The window is measured from the last in-page mint or proof playback, whichever
-// is later, so a proof holds the next context back even when the mint is already
-// old.
-func TestPlayerContextWaitsAfterProof(t *testing.T) {
-	ctx := context.Background()
-
-	held, _, _, _ := newTestMinterFull(okMint, nil)
-	if err := held.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	// The first call proves the session, so the second one reads the marks set
-	// below instead of a proof it just performed.
-	if _, _, err := held.PlayerContext(ctx, "vid"); err != nil {
-		t.Fatalf("first player-context: %v", err)
-	}
-	held.mintSeparation = 50 * time.Millisecond
-	proofAt := time.Now()
-	held.mu.Lock()
-	held.lastMintAt = proofAt.Add(-time.Hour) // an anchor on the mint alone would not wait
-	held.lastProofAt = proofAt
-	held.mu.Unlock()
-
-	if _, _, err := held.PlayerContext(ctx, "vid2"); err != nil {
-		t.Fatalf("player-context: %v", err)
-	}
-	if elapsed := time.Since(proofAt); elapsed < 50*time.Millisecond {
-		t.Errorf("player-context returned %v after the proof, want at least the 50ms separation", elapsed)
-	}
-	if got := held.metrics.SeparationWaits.Load(); got != 1 {
-		t.Errorf("separation_waits = %d, want 1", got)
-	}
-
-	// A context handed out earlier does not extend the window: with the mint and
-	// the proof both old, a preceding handoff must not cause a wait.
-	free, _, _, _ := newTestMinterFull(okMint, nil)
-	if err := free.Warm(ctx); err != nil {
-		t.Fatalf("warm: %v", err)
-	}
-	if _, _, err := free.PlayerContext(ctx, "vid"); err != nil {
-		t.Fatalf("first player-context: %v", err)
-	}
-	free.mintSeparation = 5 * time.Second
-	free.mu.Lock()
-	free.lastMintAt = time.Now().Add(-10 * time.Second)
-	free.lastProofAt = time.Now().Add(-10 * time.Second)
-	free.lastEstablishAt = time.Now() // the handoff just performed
-	free.mu.Unlock()
-
-	start := time.Now()
-	if _, _, err := free.PlayerContext(ctx, "vid2"); err != nil {
-		t.Fatalf("player-context: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Errorf("player-context took %v, want no wait: a context handoff does not extend the window", elapsed)
-	}
-	if got := free.metrics.SeparationWaits.Load(); got != 0 {
-		t.Errorf("separation_waits = %d, want 0", got)
-	}
-}
-
-// A second SessionSnapshot call on an already-proved session neither waits nor
-// moves lastProofAt. The real EnsureEstablished short-circuits there without
-// playing anything, so marking a proof would move the separation anchor and
-// make every later call wait for nothing.
+// A second SessionSnapshot call on an already-proved session plays no second
+// proof.
 func TestSecondSessionSnapshotSkipsPhantomProof(t *testing.T) {
 	ctx := context.Background()
 	m, _, sessions, smu := newTestMinter(okMint)
 
 	if _, _, _, err := m.SessionSnapshot(ctx); err != nil {
 		t.Fatalf("first session snapshot: %v", err)
-	}
-	m.mu.Lock()
-	firstProof := m.lastProofAt
-	m.mu.Unlock()
-	if firstProof.IsZero() {
-		t.Fatal("lastProofAt is zero after the first snapshot")
 	}
 	smu.Lock()
 	fs := (*sessions)[0]
@@ -3362,46 +2974,22 @@ func TestSecondSessionSnapshotSkipsPhantomProof(t *testing.T) {
 		t.Fatalf("EnsureEstablished calls after the first snapshot = %d, want 1", got)
 	}
 
-	// A window much longer than the gap since the first call, whose marks are
-	// still fresh, makes any wait anchored on them unmistakable.
-	m.mintSeparation = 300 * time.Millisecond
-
-	start := time.Now()
 	if _, _, _, err := m.SessionSnapshot(ctx); err != nil {
 		t.Fatalf("second session snapshot: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
-		t.Errorf("second session snapshot took %v, want no wait: the session was already proved", elapsed)
-	}
-	if got := m.metrics.SeparationWaits.Load(); got != 0 {
-		t.Errorf("separation_waits = %d, want 0", got)
 	}
 	if got := fs.proofCount(); got != 1 {
 		t.Errorf("EnsureEstablished calls after the second snapshot = %d, want 1 (an already-proved session must not be re-proved)", got)
 	}
-	m.mu.Lock()
-	secondProof := m.lastProofAt
-	m.mu.Unlock()
-	if !secondProof.Equal(firstProof) {
-		t.Errorf("lastProofAt moved from %v to %v; a short-circuited establishment must not move it", firstProof, secondProof)
-	}
 }
 
 // A second SelfTest call on an already-proved session does not call
-// EnsureEstablished again or move lastProofAt, for the same reason as
-// SessionSnapshot above.
+// EnsureEstablished again.
 func TestSelfTestSecondCallSkipsPhantomProof(t *testing.T) {
 	m, _, sessions, smu := newTestMinter(okMint)
 	ctx := context.Background()
 
 	if err := m.SelfTest(ctx); err != nil {
 		t.Fatalf("first self-test: %v", err)
-	}
-	m.mu.Lock()
-	firstProof := m.lastProofAt
-	m.mu.Unlock()
-	if firstProof.IsZero() {
-		t.Fatal("lastProofAt is zero after the first self-test")
 	}
 	smu.Lock()
 	fs := (*sessions)[0]
@@ -3415,12 +3003,6 @@ func TestSelfTestSecondCallSkipsPhantomProof(t *testing.T) {
 	}
 	if got := fs.proofCount(); got != 1 {
 		t.Errorf("EnsureEstablished calls after the second self-test = %d, want 1 (an already-proved session must not be re-proved)", got)
-	}
-	m.mu.Lock()
-	secondProof := m.lastProofAt
-	m.mu.Unlock()
-	if !secondProof.Equal(firstProof) {
-		t.Errorf("lastProofAt moved from %v to %v; a short-circuited establishment must not move it", firstProof, secondProof)
 	}
 }
 
@@ -3466,8 +3048,7 @@ func TestProofCooldownWarnOncePerWindow(t *testing.T) {
 	var logs bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	fs := &fakeSession{mint: okMint, establishErr: errors.New("full-length proof failed")}
-	m := NewMinter("v", browser.Options{Logger: log}, 0, 0, 0)
-	m.mintSeparation = 0
+	m := NewMinter("v", browser.Options{Logger: log}, 0, 0)
 	m.launch = func(context.Context) (minterSession, error) { return fs, nil }
 	ctx := context.Background()
 
@@ -3697,10 +3278,8 @@ func TestSelfTestFailureThenPlayerContextRelaunchesAfterCooldown(t *testing.T) {
 	}
 }
 
-// Publishing a new generation clears the previous session's mint, proof, and
-// establishment marks, and any pending proof-failure cool-down: none of that
-// history describes the fresh page. The relaunch's pre-mint then sets
-// lastMintAt again.
+// Publishing a new generation clears any pending proof-failure cool-down: that
+// history does not describe the fresh page.
 func TestEnsureResetsMarksOnNewGeneration(t *testing.T) {
 	m, launches, _, _ := newTestMinter(okMint)
 	ctx := context.Background()
@@ -3708,13 +3287,8 @@ func TestEnsureResetsMarksOnNewGeneration(t *testing.T) {
 	if err := m.Warm(ctx); err != nil { // gen 1
 		t.Fatalf("warm: %v", err)
 	}
-	// Give generation 1 a full set of marks and a recorded proof failure, as a
-	// live session accumulates over time.
+	// Give generation 1 a recorded proof failure.
 	m.mu.Lock()
-	oldMint := time.Now().Add(-time.Hour)
-	m.lastMintAt = oldMint
-	m.lastProofAt = time.Now().Add(-time.Hour)
-	m.lastEstablishAt = time.Now().Add(-time.Hour)
 	m.proofFailGen = m.gen
 	m.proofFailedAt = time.Now().Add(-time.Hour)
 	gen1 := m.gen
@@ -3734,15 +3308,6 @@ func TestEnsureResetsMarksOnNewGeneration(t *testing.T) {
 	defer m.mu.Unlock()
 	if m.gen == gen1 {
 		t.Fatal("generation did not advance")
-	}
-	if m.lastMintAt.IsZero() || m.lastMintAt.Equal(oldMint) {
-		t.Errorf("lastMintAt = %v, want the new generation's pre-mint time, not zero or the old generation's mark", m.lastMintAt)
-	}
-	if !m.lastProofAt.IsZero() {
-		t.Errorf("lastProofAt = %v, want zero on a fresh generation", m.lastProofAt)
-	}
-	if !m.lastEstablishAt.IsZero() {
-		t.Errorf("lastEstablishAt = %v, want zero on a fresh generation", m.lastEstablishAt)
 	}
 	if m.proofFailGen != 0 {
 		t.Errorf("proofFailGen = %d, want 0 on a fresh generation", m.proofFailGen)
@@ -5062,8 +4627,7 @@ func TestPlayerContextBotCheckOnReplacementRefusesWithWait(t *testing.T) {
 		pcCalls.Add(1)
 		return browser.PlayerContext{}, botCheck()
 	}
-	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0, 0)
-	m.mintSeparation = 0
+	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
 	m.launch = func(context.Context) (minterSession, error) {
 		launches.Add(1)
 		return &fakeSession{mint: okMint, playerCtx: walled}, nil
@@ -5152,8 +4716,7 @@ func TestProofBotCheckRelaunchesAtOnce(t *testing.T) {
 // as a session that could not prove full-length streaming.
 func TestProofBotCheckOnReplacementIsCountedAndNamed(t *testing.T) {
 	var logs bytes.Buffer
-	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0, 0)
-	m.mintSeparation = 0
+	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
 	m.launch = func(context.Context) (minterSession, error) {
 		return &fakeSession{mint: okMint, establishErr: botCheck()}, nil
 	}
@@ -5269,8 +4832,7 @@ func TestBotCheckRelaunchOncePerWindow(t *testing.T) {
 func TestSelfTestBotCheckCountsWithoutCooldown(t *testing.T) {
 	var logs bytes.Buffer
 	var launches atomic.Int64
-	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0, 0)
-	m.mintSeparation = 0
+	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
 	m.launch = func(context.Context) (minterSession, error) {
 		if launches.Add(1) == 1 {
 			return &fakeSession{mint: okMint, establishErr: botCheck()}, nil

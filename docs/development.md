@@ -36,30 +36,6 @@ include the full-length WEB SABR download
 video for the multitrack subtest of `TestPlayerContextFieldsHTTP`, which skips
 without one.
 
-`TestAgingMatrix` is an opt-in measurement of how an artifact's age affects a
-capped stream, not a regression test. It runs for tens of minutes, reports a
-tally rather than a pass/fail on truncation, and skips unless
-`WAXSEAL_E2E_AGING` selects a matrix:
-
-- `1`: which artifact's age predicts a truncated stream.
-- `2`: how much separation between a mint and a served context is enough.
-- `3`: the same question for the distance between the proof playback and the
-  served context.
-
-`WAXSEAL_E2E_AGING_N` sets the iterations per arm (default 6), and
-`WAXSEAL_E2E_AGING_DELAY` the run-wide delay between warming and streaming
-(default `30s`; an arm with its own delay ignores it). Every in-process daemon
-keeps its mint-to-establishment gate (12s unless `WAXSEAL_MINT_SEPARATION`
-overrides it), so a default run is a regression check: every arm should stream
-full length.
-
-`WAXSEAL_E2E_AGING_SEPARATION` (a Go duration such as `1ms`) overrides that gate
-so the arms measure raw gaps; since attestation pre-mints the token, the
-token-age arms then measure time since attestation. Matrix `3` refuses it,
-because each of its arms sets the gate to its own gap, and its records carry an
-`anchor=` column from the daemon's log proving each iteration waited on the
-proof, not a mint.
-
 The `client` package is a reusable, consumer-agnostic HTTP client; the
 `provider/` module adapts it to the token-provider interface a streaming
 consumer expects.

@@ -1,9 +1,9 @@
 # WaxSeal
 
-WaxSeal is a YouTube **PO token** provider. It runs Google's BotGuard in a real
-headless Chromium, which reliably yields tokens with the **integrity** grade,
-and serves them from a bgutil-compatible HTTP daemon. A CLI and a Go client
-come with it.
+WaxSeal is a YouTube **PO token** provider. It keeps a real headless Chromium
+on YouTube's watch page, where YouTube attests the browser itself, and serves
+the tokens that browser streams with, and the streaming contexts they belong
+to, from a bgutil-compatible HTTP daemon. A CLI and a Go client come with it.
 
 ## Quick start
 
@@ -21,6 +21,11 @@ services:
       # before publishing on 0.0.0.0 or a LAN address.
       - "127.0.0.1:4416:4416"
     shm_size: 1gb # headless Chromium's working space
+    environment:
+      # The browser's timezone, which YouTube checks against where the daemon's
+      # address appears to be. Set WAXSEAL_TZ to a zone near there: this
+      # machine's own, unless a VPN or proxy moves the address.
+      TZ: ${WAXSEAL_TZ:?set it to your timezone, such as Europe/Berlin}
     stop_grace_period: 70s # covers the daemon's 60s request drain; compose's default is 10s
     # Chromium runs with --no-sandbox, so the container is the sandbox: the
     # image's non-root user, no capabilities, no privilege escalation.
@@ -36,21 +41,25 @@ services:
 ```
 
 ```sh
-docker compose up -d --wait   # returns once the daemon is healthy
-curl -s localhost:4416/get_pot -d '{"content_binding":"<video_id>"}'
+echo WAXSEAL_TZ=America/Chicago >> .env   # your own timezone
+docker compose up -d --wait               # returns once the daemon is healthy
+curl -s localhost:4416/get_pot -d '{"content_binding":"<video_id>","scope":"gvs"}'
 ```
 
 ```json
 {"poToken":"MnRV...","contentBinding":"<video_id>","expiresAt":"2026-07-01T18:00:00Z"}
 ```
 
-The first token or context request may wait up to 12 seconds more behind the
-mint-separation gate ([why](docs/api.md#get-post-player-context)).
-
 Tokens are bound to the daemon's egress IP, so whatever fetches media with them
 must leave from the same IP: run it on the same host, or in a container that
 shares the daemon's network namespace
 ([snippet](docs/deployment.md#run-a-consumer-on-the-same-egress-ip)).
+
+YouTube also checks the browser's timezone against where that IP appears to
+be, and refuses a daemon whose timezone is far from it. No default suits every
+machine, so the file takes the zone from `WAXSEAL_TZ` and compose stops without
+one. It has to be within a couple of hours of the IP's own
+([details](docs/deployment.md#set-the-timezone)).
 
 `WAXSEAL_VERSION=1.6.1 docker compose up -d --wait` pins a release.
 [docs/deployment.md](docs/deployment.md) has the optional extras as paste-in
@@ -70,15 +79,16 @@ building the image.
 | `GET` | `/metrics` | Operational counters |
 
 ```sh
-curl -s localhost:4416/get_pot -d '{"content_binding":"<video_id | visitor_data>"}'
+curl -s localhost:4416/get_pot -d '{"content_binding":"<video_id>","scope":"gvs"}'
 curl -s localhost:4416/player-context -d '{"video_id":"<video_id>"}'
 curl -s localhost:4416/session
 curl -s localhost:4416/ping
 curl -s localhost:4416/metrics
 ```
 
-For `/get_pot`, `content_binding` is a video ID for a player token or visitor
-data for a GVS token. [Errors](docs/api.md#errors) are JSON,
+For `/get_pot`, `content_binding` is a video ID; add `"scope":"gvs"` for the
+token to stream that video with, which a `/player-context` also carries as
+`po_token`. [Errors](docs/api.md#errors) are JSON,
 `{"error":"...","code":"..."}`, and carry `Retry-After` when the daemon expects
 the refusal to lift on its own.
 
@@ -113,7 +123,7 @@ The daemon reads these environment variables, and a flag outranks its variable.
 | `WAXSEAL_REPORT_DEBOUNCE` | `--report-debounce` | `5m` | Spacing between recycles driven by `/report` |
 | `WAXSEAL_IDLE_TIMEOUT` | `--idle-timeout` | off | Time without use after which the browser closes to free its memory; minimum `1m` |
 | `WAXSEAL_SHUTDOWN_TIMEOUT` | `--shutdown-timeout` | `60s` | How long a stopping daemon drains in-flight requests |
-| `WAXSEAL_MINT_SEPARATION` | none | `12s` | Spacing kept between a token mint, a streaming proof, and a served context |
+| `TZ` | none | the system's; UTC in the image | The browser's timezone, which has to be near the daemon's IP |
 | `WAXSEAL_CHROME_BIN` | none | auto-detected | The browser binary, for every command |
 | `WAXSEAL_UA_HINTS` | none | `real` | Client-hint source, `real` or `synthetic` |
 

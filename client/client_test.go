@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -41,6 +42,39 @@ func TestPOToken(t *testing.T) {
 	}
 	if tok.ExpiresAt.IsZero() {
 		t.Error("expiresAt not parsed")
+	}
+}
+
+// RefreshPOToken asks the daemon to skip its cache; POToken sends no such
+// field, so a daemon that predates it sees the request it always did.
+func TestRefreshPOTokenBypassesTheCache(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		bodies = append(bodies, req)
+		_ = json.NewEncoder(w).Encode(map[string]any{"poToken": "TOK"})
+	}))
+	defer srv.Close()
+	c := client.New(srv.URL)
+	ctx := context.Background()
+
+	if _, err := c.POToken(ctx, "VID", "gvs"); err != nil {
+		t.Fatalf("POToken: %v", err)
+	}
+	tok, err := c.RefreshPOToken(ctx, "VID", "gvs")
+	if err != nil || tok.Value != "TOK" {
+		t.Fatalf("RefreshPOToken: token = %+v, err = %v", tok, err)
+	}
+	if _, sent := bodies[0]["bypass_cache"]; sent {
+		t.Errorf("POToken sent bypass_cache: %v", bodies[0])
+	}
+	want := map[string]any{"content_binding": "VID", "scope": "gvs", "bypass_cache": true}
+	if !reflect.DeepEqual(bodies[1], want) {
+		t.Errorf("RefreshPOToken sent %v, want %v", bodies[1], want)
+	}
+	if _, err := c.RefreshPOToken(ctx, "", "gvs"); err == nil {
+		t.Error("an empty binding was accepted")
 	}
 }
 
@@ -143,6 +177,7 @@ func TestPlayerContext(t *testing.T) {
 			"playability_status":       "OK",
 			"player_url":               "https://www.youtube.com/s/player/abc/base.js",
 			"server_abr_streaming_url": "https://r1.googlevideo.com/videoplayback?n=scram",
+			"po_token":                 "MgR0b2tu",
 			"visitor_data":             "VD",
 			"client_version":           "2.0",
 			"user_agent":               "Mozilla/5.0 (X11; Linux x86_64) Chrome/149.0.0.0",
@@ -177,6 +212,9 @@ func TestPlayerContext(t *testing.T) {
 	}
 	if pc.UserAgent != "Mozilla/5.0 (X11; Linux x86_64) Chrome/149.0.0.0" {
 		t.Errorf("user_agent = %q, want the identity the context was minted under", pc.UserAgent)
+	}
+	if pc.POToken != "MgR0b2tu" {
+		t.Errorf("po_token = %q, want the context's stream token", pc.POToken)
 	}
 	if pc.SessionGeneration != 3 {
 		t.Errorf("session_generation = %d, want 3", pc.SessionGeneration)

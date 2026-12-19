@@ -103,6 +103,12 @@ type subscription struct {
 	sessionID string
 	methods   map[string]bool
 	ch        chan eventMsg
+	// keep, when set, drops an event of a subscribed method it returns false
+	// for. It runs on the read loop, one event at a time, so it may keep state
+	// of its own but must not block.
+	keep func(method string, params json.RawMessage) bool
+	// dropped counts events lost to a full channel.
+	dropped atomic.Int64
 }
 
 // Conn owns the pipe transport to one Chromium process: the write side, a read
@@ -268,12 +274,13 @@ func (c *Conn) dispatchEvent(f inFrame) {
 		if s.sessionID != "" && s.sessionID != f.SessionID {
 			continue
 		}
-		if !s.methods[f.Method] {
+		if !s.methods[f.Method] || (s.keep != nil && !s.keep(f.Method, f.Params)) {
 			continue
 		}
 		select {
 		case s.ch <- eventMsg{method: f.Method, params: f.Params}:
 		default: // full subscriber: drop, do not block the read loop
+			s.dropped.Add(1)
 		}
 	}
 	c.subMu.Unlock()
@@ -410,13 +417,20 @@ func (c *Conn) write(ctx context.Context, data []byte) error {
 
 // subscribe registers an event subscription for sessionID and the given methods.
 func (c *Conn) subscribe(sessionID string, methods ...string) *subscription {
+	return c.subscribeKeeping(sessionID, eventChanBuffer, nil, methods...)
+}
+
+// subscribeKeeping is subscribe with a channel of the given capacity and an
+// optional keep filter (see subscription.keep), for a domain whose events
+// outnumber the ones the subscriber wants.
+func (c *Conn) subscribeKeeping(sessionID string, capacity int, keep func(string, json.RawMessage) bool, methods ...string) *subscription {
 	set := make(map[string]bool, len(methods))
 	for _, m := range methods {
 		set[m] = true
 	}
 	c.subMu.Lock()
 	c.nextSub++
-	s := &subscription{id: c.nextSub, sessionID: sessionID, methods: set, ch: make(chan eventMsg, eventChanBuffer)}
+	s := &subscription{id: c.nextSub, sessionID: sessionID, methods: set, ch: make(chan eventMsg, capacity), keep: keep}
 	if c.subs == nil {
 		c.subs = make(map[int]*subscription)
 	}

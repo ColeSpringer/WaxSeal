@@ -70,14 +70,25 @@ var baseArgs = []string{
 	"--use-mock-keychain",
 }
 
+// headlessArgs put a headless Chromium on a desktop-sized screen. Its default
+// is an 800x600 screen, and YouTube's attestation call carries the screen and
+// window sizes: on 2026-12-19 a default-sized session's player was refused
+// past the preview in 8 of 8 launches, and this geometry was served in 8 of 8
+// run alongside them. A headful browser keeps its real display.
+var headlessArgs = []string{
+	"--headless=new",
+	"--screen-info={1920x1080}",
+	"--window-size=1366,900",
+}
+
 // BuildArgs returns the Chromium argv for a profile directory, sorted so the
-// order of baseArgs does not matter. headful drops --headless=new.
+// order of baseArgs does not matter. headful drops headlessArgs.
 func BuildArgs(profileDir string, headful bool) []string {
-	args := make([]string, 0, len(baseArgs)+2)
+	args := make([]string, 0, len(baseArgs)+len(headlessArgs)+1)
 	args = append(args, baseArgs...)
 	args = append(args, "--user-data-dir="+profileDir)
 	if !headful {
-		args = append(args, "--headless=new")
+		args = append(args, headlessArgs...)
 	}
 	sort.Strings(args)
 	return args

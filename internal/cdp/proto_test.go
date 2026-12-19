@@ -22,8 +22,9 @@ func readFixture(t *testing.T, name string) []byte {
 }
 
 // TestArgvGolden asserts BuildArgs equals the previous driver's captured argv,
-// with remote-debugging-port replaced by remote-debugging-pipe and the three
-// memory-saving names added to --disable-features (see baseArgs).
+// with remote-debugging-port replaced by remote-debugging-pipe, the three
+// memory-saving names added to --disable-features (see baseArgs), and the
+// headless screen and window sizes (see headlessArgs).
 func TestArgvGolden(t *testing.T) {
 	const profile = "/waxseal-profile"
 
@@ -52,11 +53,14 @@ func TestArgvGolden(t *testing.T) {
 	}
 }
 
-// TestArgvHeadfulDropsHeadless confirms headful mode drops the headless flag.
+// TestArgvHeadfulDropsHeadless confirms headful mode drops the headless flag
+// and the screen it fabricates, since a headful browser has a real display.
 func TestArgvHeadfulDropsHeadless(t *testing.T) {
 	for _, a := range BuildArgs("/p", true) {
-		if strings.HasPrefix(a, "--headless") {
-			t.Errorf("headful argv contains %q", a)
+		for _, prefix := range []string{"--headless", "--screen-info", "--window-size"} {
+			if strings.HasPrefix(a, prefix) {
+				t.Errorf("headful argv contains %q", a)
+			}
 		}
 	}
 	var hasHeadless bool

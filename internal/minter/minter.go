@@ -11,8 +11,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +26,6 @@ type Minter struct {
 	maxAge          time.Duration // recycle the session once it is older than this
 	streamingMaxAge time.Duration // recycle on the next streaming handoff once older than this; 0 disables
 	reportDebounce  time.Duration // refill interval of the report budget (see ReportBurst)
-	mintSeparation  time.Duration // spacing kept between an in-page mint and a context establishment
 
 	// skipPremint turns off the mint ensure performs at attestation. Only
 	// InjectSessionForTest sets it, so a dependent package's injected session sees
@@ -79,15 +76,6 @@ type Minter struct {
 	reportTokens   float64
 	reportRefillAt time.Time
 
-	// lastMintAt, lastProofAt, and lastEstablishAt are when the page last
-	// completed an in-page mint, passed a full-length proof, and attempted any
-	// playback (see markPlayback). They anchor the separation gates
-	// (waitBeforeMint, waitBeforeEstablish) and describe one page, so publishing
-	// a new generation clears them.
-	lastMintAt      time.Time
-	lastProofAt     time.Time
-	lastEstablishAt time.Time
-
 	// proofFailGen and proofFailedAt record the generation and time of the last
 	// failed proof or bot check, so prove can refuse requests during the
 	// cool-down without paying another proof attempt. A new generation or a
@@ -116,6 +104,15 @@ type Minter struct {
 	// so a replacement that proves and then walls on a context cannot claim a
 	// second one.
 	botCheckRelaunchedAt time.Time
+
+	// refusedStreak counts the sessions in a row whose attestation YouTube
+	// refused (see reroll); refusedAt and refusedCause describe the newest. Past
+	// refusedFreeRerolls each one holds the next launch back (see
+	// launchWaitLocked). A refused session is published like any other, so
+	// publishing does not clear them: only a passing proof does.
+	refusedStreak int
+	refusedAt     time.Time
+	refusedCause  error
 
 	// What the idle timeout measures (see holdPage, closeIdle), guarded by mu.
 	// lastUsedAt is when a request that took the browser last released the
@@ -219,10 +216,6 @@ type minterMetrics struct {
 	// be confirmed beyond the status-2 cap. Attempts are counted by
 	// PlayerContextFailures; this counter is once per request.
 	Status2Rejections atomic.Int64
-	// SeparationWaits counts each wait (not each request) that held an operation
-	// back to keep an in-page mint and a context establishment mintSeparation
-	// apart.
-	SeparationWaits atomic.Int64
 	// UnprovenRejections counts player-context and session requests refused
 	// because no session proved full-length streaming: a failed proof, a
 	// cool-down (after a failed proof or a bot check), or a browser that died
@@ -233,6 +226,9 @@ type minterMetrics struct {
 	// context. A cool-down refusal that follows is counted under
 	// UnprovenRejections, whichever failure opened the cool-down.
 	BotChecks atomic.Int64
+	// AttestationRefusals counts each session whose attestation YouTube refused,
+	// at a proof or at a context (see reroll). Once per session.
+	AttestationRefusals atomic.Int64
 	// UnrecognizedLoginRefusals counts verdicts the browser flagged as a possible
 	// rephrased bot wall (browser.UnplayableError.UnrecognizedLogin). They are
 	// answered as unavailable but not negative-cached. Once per request, since
@@ -287,23 +283,6 @@ const (
 	// as gone. A budget drained by recent reports may not cover it.
 	ReportBurst = 4
 
-	// DefaultMintSeparation is how far apart the daemon keeps an in-page mint and
-	// a context establishment (WAXSEAL_MINT_SEPARATION overrides it). 12 s clears
-	// both measured edges. Mint: a context 0.6 s after the mint of the token that
-	// streamed it was graded a preview 6 of 6 times, and ran full length 6 of 6 at
-	// 10.6 s. Proof: a context 3 s after the proof ran full length 0 of 4 times,
-	// and 4 of 4 at 12 s; a later sweep (WAXSEAL_E2E_AGING=3) ran 4 of 4 from 3 s
-	// up, so that egress's edge was below 3 s, but the 3 s failures still stand.
-	DefaultMintSeparation = 12 * time.Second
-
-	// MintSeparationEnv overrides DefaultMintSeparation with a positive Go
-	// duration, for example "20s".
-	MintSeparationEnv = "WAXSEAL_MINT_SEPARATION"
-
-	// MintSeparationWarn marks an override large enough that a first context has
-	// to wait most of the way to the per-request budget before it is served.
-	MintSeparationWarn = 60 * time.Second
-
 	// proofRetryCooldown bounds how often a session that failed to prove pays
 	// another proof attempt. A proof can hold mintMu for up to a minute, so
 	// retrying on every request would stall every request behind a broken session
@@ -320,6 +299,17 @@ const (
 	// botCheckRelaunchWindow is how often a bot check may buy a fresh identity. A
 	// passing proof does not reset it (see botCheckRelaunchedAt).
 	botCheckRelaunchWindow = 10 * time.Minute
+
+	// refusedFreeRerolls is how many sessions in a row YouTube may refuse before
+	// replacing the next one has to wait. A refusal is settled at the session's
+	// attestation, so a fresh identity is the only answer and waiting buys
+	// nothing; the bound is for an environment where every identity is refused,
+	// which then relaunches at the failed-launch rate instead of in a loop.
+	refusedFreeRerolls = 3
+
+	// contentTokenLifetime is how long a token the page's player minted is
+	// served from the cache and stated as valid.
+	contentTokenLifetime = 30 * time.Minute
 
 	// launchRetryBase is how long the first failed launch refuses requests before
 	// another is tried, and launchRetryMax caps the doubling. Without the window
@@ -349,6 +339,25 @@ var selfTestMintRetryDelay = 1 * time.Second
 // shorten it, so it is a var.
 var launchBudget = 3 * time.Minute
 
+// scopeGVS is the /get_pot scope of a stream token, the one a video-bound
+// request is answered for from the page's own player (see mintContentToken).
+const scopeGVS = "gvs"
+
+// KindPage is the MintResult.Kind of a token the page's own player minted,
+// beside the "integrity" and "fallback" of the daemon's own attestation.
+const KindPage = "page"
+
+// videoIDLen is the length of a YouTube video ID. browser.ValidVideoID leaves
+// it out of the API's contract, but telling a video apart from the other
+// thing a stream token is bound to, a visitor data string of several times
+// the length, needs it.
+const videoIDLen = 11
+
+// videoBound reports whether a content binding names a video.
+func videoBound(binding string) bool {
+	return len(binding) == videoIDLen && browser.ValidVideoID(binding)
+}
+
 // ErrNoSession reports that the tenant has no attested session, which callers
 // such as server /ping treat as benign rather than as a probe failure.
 var ErrNoSession = errors.New("waxseal: no attested session")
@@ -370,7 +379,8 @@ var ErrClosed = errors.New("waxseal: minter closed")
 var ErrUnproven = errors.New("waxseal: session has not proved full-length streaming")
 
 // ErrLaunchCooldown reports a request refused without a launch because the last
-// one failed too recently (see launchCooldown). It wraps that failure.
+// one failed, or YouTube refused the sessions before it, too recently (see
+// launchWaitLocked). It wraps that failure.
 var ErrLaunchCooldown = errors.New("waxseal: session launch is cooling down")
 
 // ErrSelfTestMint reports that SelfTest attested a session and then could not
@@ -412,13 +422,38 @@ func launchCooldown(streak int) time.Duration {
 	return d
 }
 
-// launchWaitLocked is what remains of the launch cool-down at now, or zero when
-// none is open. The caller must hold m.mu.
+// launchWaitLocked is what remains at now of the cool-down holding the next
+// launch back, or zero when none is open: the longer of a failed launch's and
+// a refused session's. The caller must hold m.mu.
 func (m *Minter) launchWaitLocked(now time.Time) time.Duration {
+	return max(0, m.failedLaunchWaitLocked(now), m.refusedWaitLocked(now))
+}
+
+func (m *Minter) failedLaunchWaitLocked(now time.Time) time.Duration {
 	if m.launchFailStreak == 0 {
 		return 0
 	}
-	return max(0, m.launchFailedAt.Add(launchCooldown(m.launchFailStreak)).Sub(now))
+	return m.launchFailedAt.Add(launchCooldown(m.launchFailStreak)).Sub(now)
+}
+
+// refusedWaitLocked is the wait refused sessions have earned: none for the
+// first refusedFreeRerolls in a row, then a failed launch's schedule.
+func (m *Minter) refusedWaitLocked(now time.Time) time.Duration {
+	over := m.refusedStreak - refusedFreeRerolls
+	if over <= 0 {
+		return 0
+	}
+	return m.refusedAt.Add(launchCooldown(over)).Sub(now)
+}
+
+// launchRefusalLocked is ensure's refusal while a cool-down holds the next
+// launch back, naming whichever failure holds it longer. The caller must hold
+// m.mu and have found launchWaitLocked positive.
+func (m *Minter) launchRefusalLocked(now time.Time) error {
+	if m.refusedWaitLocked(now) > m.failedLaunchWaitLocked(now) {
+		return fmt.Errorf("%w (sessions YouTube refused in a row: %d): %w", ErrLaunchCooldown, m.refusedStreak, m.refusedCause)
+	}
+	return fmt.Errorf("%w (failed launches in a row: %d): %w", ErrLaunchCooldown, m.launchFailStreak, m.launchFailCause)
 }
 
 // gradeLaunch sorts a failed launch. graded says the next one would fail too,
@@ -444,10 +479,8 @@ func botCheckRefusal(cause error) error {
 // launches a browser only when an operation first needs a session.
 // streamingMaxAge forces a fresh session on the next streaming handoff once the
 // current one is older (0 disables). reportDebounce is the report budget's
-// refill interval (<=0 uses DefaultReportDebounce). A positive mintSeparation
-// overrides the env-derived mint-to-establishment spacing (see
-// resolveMintSeparation).
-func NewMinter(video string, opts browser.Options, streamingMaxAge, reportDebounce, mintSeparation time.Duration) *Minter {
+// refill interval (<=0 uses DefaultReportDebounce).
+func NewMinter(video string, opts browser.Options, streamingMaxAge, reportDebounce time.Duration) *Minter {
 	log := opts.Logger
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -462,7 +495,6 @@ func NewMinter(video string, opts browser.Options, streamingMaxAge, reportDeboun
 		maxAge:          minterDefaultMaxAge,
 		streamingMaxAge: streamingMaxAge,
 		reportDebounce:  reportDebounce,
-		mintSeparation:  resolveMintSeparation(mintSeparation, log),
 		reportTokens:    ReportBurst, // start with the full burst allowance
 		reportRefillAt:  time.Now(),
 		cache:           make(map[string]cachedToken),
@@ -473,120 +505,12 @@ func NewMinter(video string, opts browser.Options, streamingMaxAge, reportDeboun
 	return m
 }
 
-// mintSeparationUnparseableOnce and mintSeparationLargeOnce log their warnings
-// once per process, since every tenant that falls back to
-// WAXSEAL_MINT_SEPARATION reads the same value.
-var (
-	mintSeparationUnparseableOnce sync.Once
-	mintSeparationLargeOnce       sync.Once
-)
-
-// ParseMintSeparation reads a MintSeparationEnv value: blank is the default,
-// anything else must be a positive Go duration. It is the single definition of
-// what the variable accepts, so the server command can refuse a bad value at
-// startup while a library caller keeps the lenient default below.
-func ParseMintSeparation(raw string) (time.Duration, error) {
-	if raw = strings.TrimSpace(raw); raw == "" {
-		return DefaultMintSeparation, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("invalid %s %q: want a positive Go duration such as 20s", MintSeparationEnv, raw)
-	}
-	return d, nil
-}
-
-// mintSeparationFromEnv reads the mint-to-establishment spacing for a caller
-// that did not set one. A value ParseMintSeparation refuses keeps the default
-// and logs why, once per process.
-func mintSeparationFromEnv(log *slog.Logger) time.Duration {
-	raw := os.Getenv(MintSeparationEnv)
-	d, err := ParseMintSeparation(raw)
-	if err != nil {
-		mintSeparationUnparseableOnce.Do(func() {
-			log.Warn("minter: ignoring "+MintSeparationEnv+"; want a positive Go duration such as 20s",
-				"value", raw, "using", DefaultMintSeparation)
-		})
-		return DefaultMintSeparation
-	}
-	if d > MintSeparationWarn {
-		mintSeparationLargeOnce.Do(func() {
-			log.Warn("minter: "+MintSeparationEnv+" is large; values near the request budget make first contexts time out",
-				"value", d)
-		})
-	}
-	return d
-}
-
-// resolveMintSeparation returns mintSeparation when it is positive (an explicit
-// override such as server.Config.MintSeparation) and otherwise the env-derived
-// default, so WAXSEAL_MINT_SEPARATION works for callers that set no override.
-func resolveMintSeparation(mintSeparation time.Duration, log *slog.Logger) time.Duration {
-	if mintSeparation > 0 {
-		return mintSeparation
-	}
-	return mintSeparationFromEnv(log)
-}
-
-// waitSeparation blocks until mintSeparation has passed since from, so in-page
-// attestation work and a context establishment never land within that window of
-// each other in either order. what and after name the held-back operation and
-// the anchor, for the log line. A zero from (nothing recorded yet) or a
-// non-positive separation returns at once.
-//
-// Callers hold mintMu for the whole wait, since releasing it would let other
-// page work slip into the window and move the anchor. The wait is normally paid
-// once per generation; meanwhile a cache-missing /get_pot queues behind it and
-// a failing /ping reports busy instead of retiring.
-func (m *Minter) waitSeparation(ctx context.Context, from time.Time, what, after string) error {
-	if from.IsZero() || m.mintSeparation <= 0 {
-		return nil
-	}
-	wait := m.mintSeparation - time.Since(from)
-	if wait <= 0 {
-		return nil
-	}
-	m.metrics.SeparationWaits.Add(1)
-	m.log.Info("minter: separation wait", "what", what, "after", after, "wait", wait.Round(time.Millisecond))
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(wait):
-		return nil
-	}
-}
-
-// waitBeforeMint holds a mint back until it is mintSeparation clear of the last
-// in-page playback attempt, successful or not (see markPlayback): a token
-// minted right after an establishment is graded the same as one minted right
-// before it.
-func (m *Minter) waitBeforeMint(ctx context.Context) error {
-	m.mu.Lock()
-	establishAt := m.lastEstablishAt
-	m.mu.Unlock()
-	return m.waitSeparation(ctx, establishAt, "mint", "establishment")
-}
-
-// waitBeforeEstablish holds a context establishment back until it is
-// mintSeparation clear of the later of the last mint and the last proof. An
-// earlier context is not an anchor: a second context taken moments after the
-// first streams full length. what names the caller.
-func (m *Minter) waitBeforeEstablish(ctx context.Context, what string) error {
-	m.mu.Lock()
-	anchor, after := m.lastMintAt, "mint"
-	if m.lastProofAt.After(anchor) {
-		anchor, after = m.lastProofAt, "proof"
-	}
-	m.mu.Unlock()
-	return m.waitSeparation(ctx, anchor, what, after)
-}
-
-// ensureProven makes the session prove full-length streaming before it hands out
-// a context, since a context that is the session's first playback is graded a
-// preview about as often as not. The proof runs once per session, normally in
-// the startup self-test, and skips the separation window: only a context served
-// to a consumer needs it. It returns the session and generation for the rest of
-// the request; what ("player-context" or "session") labels its warn lines.
+// ensureProven makes the session prove full-length streaming before it hands
+// anything out: the proof is where YouTube's verdict on the session's
+// attestation is read, and a session it refuses streams nothing past the
+// preview. The proof runs once per session, normally in the startup self-test.
+// It returns the session and generation for the rest of the request; what
+// ("player-context" or "session") labels its warn lines.
 //
 // A first failure opens proofRetryCooldown, refusing requests without another
 // attempt; a second relaunches and proves a fresh session, once per failure
@@ -596,7 +520,8 @@ func (m *Minter) waitBeforeEstablish(ctx context.Context, what string) error {
 // sessionDied) records nothing and spends no relaunch: the request proves the
 // replacement once. A bot check walls the identity, so waiting cannot lift it:
 // it relaunches at once, at most once per botCheckRelaunchWindow, and refuses
-// for botCheckCooldown when that is spent or the replacement is walled too.
+// for botCheckCooldown when that is spent or the replacement is walled too. A
+// refused attestation is the identity's too and is re-rolled (see reroll).
 func (m *Minter) ensureProven(ctx context.Context, sess minterSession, gen uint64, what string) (minterSession, uint64, error) {
 	return m.prove(ctx, sess, gen, what, true)
 }
@@ -642,8 +567,6 @@ func (m *Minter) prove(ctx context.Context, sess minterSession, gen uint64, what
 	}
 
 	proofErr := sess.EnsureEstablished(ctx)
-	// Any playback attempt, successful or not, arms the mint gate: see markPlayback.
-	m.markPlayback()
 	if proofErr == nil {
 		m.markProved()
 		return sess, gen, nil
@@ -672,6 +595,12 @@ func (m *Minter) prove(ctx context.Context, sess minterSession, gen uint64, what
 		return sess, gen, fmt.Errorf("%w: %w", ErrUnproven, proofErr)
 	}
 	deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+
+	// A refused attestation is the identity's as well, with a budget of its own
+	// that allowReplacement does not ration (see reroll).
+	if errors.Is(proofErr, browser.ErrAttestationRefused) {
+		return m.reroll(ctx, gen, what, proofErr)
+	}
 
 	// A bot check skips the first-failure step (see ensureProven).
 	if errors.Is(proofErr, browser.ErrBotCheck) {
@@ -754,56 +683,154 @@ func (m *Minter) relaunchAndProve(ctx context.Context, sess minterSession, gen u
 		return nil, 0, err
 	}
 	proofErr := newSess.EnsureEstablished(ctx)
-	m.markPlayback()
 	if proofErr != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return newSess, newGen, ctx.Err()
-		}
-		newDeadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-		// A replacement that died is refused as in prove, with nothing recorded.
-		// Checking this first keeps the "could not prove" warn below off a crash,
-		// which sessionDied's own log line would contradict.
-		if m.sessionDied(newSess, newGen, what+" proof", proofErr) {
-			m.metrics.UnprovenRejections.Add(1)
-			if newDeadline {
-				return newSess, newGen, ctx.Err()
-			}
-			m.log.Warn("minter: refusing "+what+"; the replacement session died during its proof as well",
-				"gen", newGen, "err", proofErr)
-			return newSess, newGen, fmt.Errorf("%w: %w", ErrUnproven, proofErr)
-		}
-		// A walled replacement counts as a bot check but claims no window: this
-		// request is already on its one replacement.
-		if errors.Is(proofErr, browser.ErrBotCheck) {
-			m.log.Warn("minter: refusing "+what+"; the relaunched session hit a bot check as well",
-				"gen", newGen, "err", proofErr)
-			m.recordBotCheck(newGen, proofErr, false)
-			m.metrics.UnprovenRejections.Add(1)
-			if newDeadline {
-				return newSess, newGen, ctx.Err()
-			}
-			return newSess, newGen, botCheckRefusal(proofErr)
-		}
-		m.log.Warn("minter: refusing "+what+"; relaunched session could not prove full-length streaming",
-			"gen", newGen, "err", proofErr)
-		// Record the fresh generation's failure without claiming the streak's
-		// relaunch. A just-published generation has no prior record, so
-		// secondFailure is always false; true would mean gen and newGen collided,
-		// which deserves a warn rather than a silent second relaunch.
-		if secondFailure, _ := m.recordProofFailure(newGen, proofErr, false); secondFailure {
-			m.log.Warn("minter: relaunched session's generation already carried a proof-failure record; a freshly published generation should never carry one",
-				"what", what, "gen", newGen)
-		}
-		// The failure on gen only triggered the relaunch, so this is the request's
-		// one rejection.
-		m.metrics.UnprovenRejections.Add(1)
-		if newDeadline {
-			return newSess, newGen, ctx.Err()
-		}
-		return newSess, newGen, unprovenRefusal(proofErr)
+		return m.replacementUnproven(ctx, newSess, newGen, what, proofErr)
 	}
 	m.markProved()
 	return newSess, newGen, nil
+}
+
+// replacementUnproven refuses a request whose replacement session, the one it
+// launched after giving up on another, failed its proof with proofErr. The
+// replacement gets no replacement of its own, with one exception: a refused
+// attestation, which is re-rolled on its own budget (see reroll).
+func (m *Minter) replacementUnproven(ctx context.Context, newSess minterSession, newGen uint64, what string, proofErr error) (minterSession, uint64, error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return newSess, newGen, ctx.Err()
+	}
+	newDeadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	// A replacement that died is refused as in prove, with nothing recorded.
+	// Checking this first keeps the "could not prove" warn below off a crash,
+	// which sessionDied's own log line would contradict.
+	if m.sessionDied(newSess, newGen, what+" proof", proofErr) {
+		m.countUnproven(what)
+		if newDeadline {
+			return newSess, newGen, ctx.Err()
+		}
+		m.log.Warn("minter: refusing "+what+"; the replacement session died during its proof as well",
+			"gen", newGen, "err", proofErr)
+		return newSess, newGen, fmt.Errorf("%w: %w", ErrUnproven, proofErr)
+	}
+	if errors.Is(proofErr, browser.ErrAttestationRefused) {
+		return m.reroll(ctx, newGen, what, proofErr)
+	}
+	// A walled replacement counts as a bot check but claims no window: this
+	// request is already on its one replacement.
+	if errors.Is(proofErr, browser.ErrBotCheck) {
+		m.log.Warn("minter: refusing "+what+"; the relaunched session hit a bot check as well",
+			"gen", newGen, "err", proofErr)
+		m.recordBotCheck(newGen, proofErr, false)
+		m.countUnproven(what)
+		if newDeadline {
+			return newSess, newGen, ctx.Err()
+		}
+		return newSess, newGen, botCheckRefusal(proofErr)
+	}
+	m.log.Warn("minter: refusing "+what+"; relaunched session could not prove full-length streaming",
+		"gen", newGen, "err", proofErr)
+	// Record the fresh generation's failure without claiming the streak's
+	// relaunch. A just-published generation has no prior record, so
+	// secondFailure is always false; true would mean gen and newGen collided,
+	// which deserves a warn rather than a silent second relaunch.
+	if secondFailure, _ := m.recordProofFailure(newGen, proofErr, false); secondFailure {
+		m.log.Warn("minter: relaunched session's generation already carried a proof-failure record; a freshly published generation should never carry one",
+			"what", what, "gen", newGen)
+	}
+	// The failure that triggered the relaunch only triggered it, so this is the
+	// request's one rejection.
+	m.countUnproven(what)
+	if newDeadline {
+		return newSess, newGen, ctx.Err()
+	}
+	return newSess, newGen, unprovenRefusal(proofErr)
+}
+
+// reroll answers a session whose attestation YouTube refused
+// (browser.ErrAttestationRefused), found on generation gen by a proof or a
+// context. The verdict is settled when a session attests and holds for its
+// lifetime, so the session is retired and a fresh identity proved in its
+// place, again for as long as YouTube refuses those too. The first
+// refusedFreeRerolls in a row are replaced at once; past them the next launch
+// waits (see launchWaitLocked) and this request is refused with that wait.
+// A replacement that could not be launched returns ensure's error as it is;
+// every other failure is the caller's context, ErrUnproven or a bot check.
+// The caller holds mintMu.
+func (m *Minter) reroll(ctx context.Context, gen uint64, what string, refused error) (minterSession, uint64, error) {
+	for {
+		wait := m.retireRefused(gen, what, refused)
+		if wait > 0 {
+			m.countUnproven(what)
+			return nil, 0, &RetryAfterError{Err: fmt.Errorf("%w: %w", ErrUnproven, refused), After: wait}
+		}
+		// A caller who left is owed nothing; one out of budget is refused, and
+		// the next request launches the replacement.
+		if err := ctx.Err(); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				m.countUnproven(what)
+			}
+			return nil, 0, err
+		}
+		newSess, newGen, err := m.ensure(ctx)
+		if err != nil {
+			// A launch that failed counts itself under launch_failures.
+			return nil, 0, err
+		}
+		proofErr := newSess.EnsureEstablished(ctx)
+		if proofErr == nil {
+			m.markProved()
+			return newSess, newGen, nil
+		}
+		// A refusal read as the caller's budget ran out is still a refusal:
+		// the top of the loop retires it and then answers the budget.
+		if !errors.Is(proofErr, browser.ErrAttestationRefused) {
+			return m.replacementUnproven(ctx, newSess, newGen, what, proofErr)
+		}
+		gen, refused = newGen, proofErr
+	}
+}
+
+// retireRefused records a refused attestation on gen, retires the session,
+// and returns the wait the streak has now earned before the next launch (zero
+// while re-rolls are free).
+func (m *Minter) retireRefused(gen uint64, what string, refused error) time.Duration {
+	m.metrics.AttestationRefusals.Add(1)
+	m.mu.Lock()
+	now := time.Now()
+	m.refusedStreak++
+	m.refusedAt, m.refusedCause = now, refused
+	streak, wait := m.refusedStreak, max(0, m.refusedWaitLocked(now))
+	m.mu.Unlock()
+	m.log.Warn("minter: YouTube refused this session's attestation; only a fresh identity answers that",
+		"what", what, "gen", gen, "refused_in_a_row", streak, "next_launch_in", wait.Round(time.Millisecond), "err", refused)
+	if wait > 0 {
+		// Chromium inherits the daemon's timezone, the one setting known to
+		// get every identity refused: a container's is UTC unless TZ says
+		// otherwise.
+		zone, offset := time.Now().Zone()
+		m.log.Warn("minter: YouTube keeps refusing this daemon's sessions; it refuses a browser whose timezone is far from where its address appears to be, so check TZ",
+			"timezone", zone, "utc_offset", (time.Duration(offset) * time.Second).String())
+	}
+	// Whether a launch follows is the caller's to say, so the reason claims
+	// none; a wait is certain.
+	reason := "attestation refused"
+	if wait > 0 {
+		reason += "; next launch in " + wait.Round(time.Second).String()
+	}
+	if m.retire(gen, reason, false) {
+		m.metrics.Escalations.Add(1)
+	}
+	return wait
+}
+
+// whatSelfTest labels the startup self-test where a request names its endpoint.
+const whatSelfTest = "self-test"
+
+// countUnproven counts a request refused for want of a proved session. The
+// self-test shares the paths that refuse one and is not a request.
+func (m *Minter) countUnproven(what string) {
+	if what != whatSelfTest {
+		m.metrics.UnprovenRejections.Add(1)
+	}
 }
 
 // recordProofFailure records a failed proof on gen under cause, which a
@@ -848,36 +875,16 @@ func (m *Minter) recordBotCheck(gen uint64, cause error, claimRelaunch bool) (re
 	return true
 }
 
-// markMinted records a completed in-page mint.
-func (m *Minter) markMinted() {
-	m.mu.Lock()
-	m.lastMintAt = time.Now()
-	m.mu.Unlock()
-}
-
-// markPlayback records an in-page playback attempt, a proof or a context,
-// successful or not; callers run it after every attempt. A failed attempt still
-// touched the page, so it arms the mint gate (waitBeforeMint) like a successful
-// one. A passing proof also calls markProved.
-func (m *Minter) markPlayback() {
-	m.mu.Lock()
-	m.lastEstablishAt = time.Now()
-	m.mu.Unlock()
-}
-
-// markProved records a passing full-length proof. A proof is also an
-// establishment to the mint gate, so it sets both anchors; it also clears the
-// cool-down record and ends the failure streak (see proofRelaunched).
+// markProved records a passing full-length proof: it clears the cool-down
+// record and ends the failure streaks (see proofRelaunched and refusedStreak).
 func (m *Minter) markProved() {
 	m.mu.Lock()
-	now := time.Now()
-	m.lastProofAt = now
-	m.lastEstablishAt = now
 	m.proofFailGen = 0
 	m.proofFailedAt = time.Time{}
 	m.proofCooldownWarnedAt = time.Time{}
 	m.proofFailCause, m.proofFailCooldown = nil, 0
 	m.proofRelaunched = false
+	m.refusedStreak, m.refusedAt, m.refusedCause = 0, time.Time{}, nil
 	m.mu.Unlock()
 }
 
@@ -1059,16 +1066,13 @@ func (m *Minter) ensure(ctx context.Context) (minterSession, uint64, error) {
 		}
 		la := m.launching
 		if la == nil {
-			if wait := m.launchWaitLocked(time.Now()); wait > 0 {
-				streak, cause := m.launchFailStreak, m.launchFailCause
+			if now := time.Now(); m.launchWaitLocked(now) > 0 {
+				wait, refusal := m.launchWaitLocked(now), m.launchRefusalLocked(now)
 				m.mu.Unlock()
 				m.metrics.LaunchCooldownRefusals.Add(1)
-				m.log.Debug("minter: refusing to launch; the last launch failed too recently",
-					"consecutive_failures", streak, "remaining", wait.Round(time.Millisecond))
-				return nil, 0, &RetryAfterError{
-					Err:   fmt.Errorf("%w (failed launches in a row: %d): %w", ErrLaunchCooldown, streak, cause),
-					After: wait,
-				}
+				m.log.Debug("minter: refusing to launch; a cool-down is open",
+					"remaining", wait.Round(time.Millisecond), "err", refusal)
+				return nil, 0, &RetryAfterError{Err: refusal, After: wait}
 			}
 			la = &launchAttempt{done: make(chan struct{})}
 			m.launching = la
@@ -1108,10 +1112,9 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 	}
 
 	// Mint the visitor's GVS token before publishing the session, while no
-	// other call can reach the page. It puts the token a consumer streams with
-	// well ahead of the first context establishment, the spacing
-	// waitSeparation then keeps. A failure is not fatal: the session is
-	// published anyway and the next token request mints on demand.
+	// other call can reach the page, so the first request for it is a cache
+	// hit. A failure is not fatal: the session is published anyway and the
+	// next token request mints on demand.
 	var premint browser.MintResult
 	var premintBinding string
 	preminted := false
@@ -1184,11 +1187,7 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 	// A session whose launch outlived its caller still gets the whole idle
 	// timeout before closeIdle takes it.
 	m.lastUsedAt = m.attestedAt
-	// A new page starts with no marks and no proof-failure record. A
-	// successful pre-mint sets its first mark below.
-	m.lastMintAt = time.Time{}
-	m.lastProofAt = time.Time{}
-	m.lastEstablishAt = time.Time{}
+	// A new page starts with no proof-failure record.
 	m.grantExpiresAt = time.Time{}
 	m.proofFailGen = 0
 	m.proofFailedAt = time.Time{}
@@ -1200,7 +1199,6 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 	// an unplayable video remains unplayable across a relaunch.
 	clear(m.cache)
 	if preminted {
-		m.lastMintAt = time.Now()
 		// The pre-mint's expiry bounds the session alongside maxAge. A result
 		// without one leaves that to a later mint, and one already inside the
 		// cache margin is dropped (see grantWorthRecording).
@@ -1547,13 +1545,31 @@ func (m *Minter) spendReportTokenLocked() {
 }
 
 // Mint returns a token for (scope, binding), reporting whether it came from cache.
-// It serves a cached token first, retries one failed mint in place, then
-// relaunches and attests before the final attempt.
+// A stream token bound to a video is the page's own (see mintContentToken).
+// Any other comes from the daemon's attestation: it serves a cached token
+// first, retries one failed mint in place, then relaunches and attests before
+// the final attempt.
 func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.MintResult, cached bool, err error) {
+	return m.mint(ctx, scope, binding, false)
+}
+
+// MintFresh is Mint for a consumer whose token was just rejected: nothing is
+// answered from the cache, and the new token replaces the cached one. For a
+// video's stream token the page plays the video again, so the token returned
+// is one YouTube has just accepted.
+func (m *Minter) MintFresh(ctx context.Context, scope, binding string) (browser.MintResult, error) {
+	res, _, err := m.mint(ctx, scope, binding, true)
+	return res, err
+}
+
+func (m *Minter) mint(ctx context.Context, scope, binding string, fresh bool) (res browser.MintResult, cached bool, err error) {
+	if scope == scopeGVS && videoBound(binding) {
+		return m.mintContentToken(ctx, binding, fresh)
+	}
 	key := cacheKey(scope, binding)
 	// An aged session skips the cache so the request reaches ensure, which
 	// recycles it; otherwise a cache-hit-only workload would serve it forever.
-	if !m.sessionPastMaxAge() {
+	if !fresh && !m.sessionPastMaxAge() {
 		if r, ok := m.cacheGet(key); ok {
 			m.metrics.CacheHits.Add(1)
 			return r, true, nil
@@ -1567,7 +1583,7 @@ func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.M
 	// Recheck after waiting for mintMu, which can take as long as a full-length
 	// proof: another goroutine may have filled the cache, or the session may have
 	// aged past its bound.
-	if !m.sessionPastMaxAge() {
+	if !fresh && !m.sessionPastMaxAge() {
 		if r, ok := m.cacheGet(key); ok {
 			m.metrics.CacheHits.Add(1)
 			return r, true, nil
@@ -1582,7 +1598,7 @@ func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.M
 		// request. A reported generation's tokens were dropped on arrival, so a
 		// report followed by a failed relaunch fails closed; ReportBurst and the
 		// debounce bound how often a consumer can cause that.
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !fresh {
 			if r, ok := m.cacheGet(key); ok {
 				m.metrics.CacheHits.Add(1)
 				// Warn for the launch that failed, not for each request its
@@ -1600,17 +1616,16 @@ func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.M
 	// ensure's pre-mint may have just filled this entry, so check again before
 	// minting a redundant token. No age gate: ensure just returned a generation
 	// within its bound.
-	if r, ok := m.cacheGet(key); ok {
-		m.metrics.CacheHits.Add(1)
-		return r, true, nil
+	if !fresh {
+		if r, ok := m.cacheGet(key); ok {
+			m.metrics.CacheHits.Add(1)
+			return r, true, nil
+		}
 	}
 	// Count the miss only after the rechecks, so a request served by the
 	// pre-mint counts as a hit alone and a failed launch only under
 	// launch_failures.
 	m.metrics.CacheMisses.Add(1)
-	if err := m.waitBeforeMint(ctx); err != nil {
-		return browser.MintResult{}, false, err
-	}
 	res, err = sess.Mint(ctx, binding)
 	// level 1: a live session's transient failure, one in-place retry, no
 	// re-attest. A canceled or timed-out caller and a browser that died under
@@ -1621,9 +1636,6 @@ func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.M
 	if err != nil && ctx.Err() == nil && !m.isSuperseded(sess, gen) {
 		m.metrics.MintFailures.Add(1)
 		m.log.Warn("minter: mint failed; retrying on same session", "gen", gen, "err", err)
-		if err := m.waitBeforeMint(ctx); err != nil {
-			return browser.MintResult{}, false, err
-		}
 		res, err = sess.Mint(ctx, binding)
 	}
 	if err != nil {
@@ -1647,10 +1659,49 @@ func (m *Minter) Mint(ctx context.Context, scope, binding string) (res browser.M
 		}
 	}
 	m.metrics.Mints.Add(1)
-	m.markMinted()
 	m.recordGrant(gen, res.ExpiresAt)
 	m.cachePut(key, res, gen)
 	return res, false, nil
+}
+
+// mintContentToken returns the stream token for videoID: the one the page's
+// own player mints when it plays the video, which is the only kind YouTube
+// honors past the preview. A context served for the video left it in the
+// cache; otherwise, or when the caller wants a fresh one, the page plays the
+// video to mint it, as PlayerContext does and under everything that guards a
+// context.
+func (m *Minter) mintContentToken(ctx context.Context, videoID string, fresh bool) (browser.MintResult, bool, error) {
+	key := cacheKey(scopeGVS, videoID)
+	cached := func() (browser.MintResult, bool) {
+		if fresh || m.sessionPastMaxAge() {
+			return browser.MintResult{}, false
+		}
+		r, ok := m.cacheGet(key)
+		if ok {
+			m.metrics.CacheHits.Add(1)
+		}
+		return r, ok
+	}
+	if r, ok := cached(); ok {
+		return r, true, nil
+	}
+	if err := m.knownUnplayable(videoID); err != nil {
+		return browser.MintResult{}, false, err
+	}
+	defer m.holdPage()()
+	// The request ahead on the page may have played this video.
+	if r, ok := cached(); ok {
+		return r, true, nil
+	}
+	m.metrics.CacheMisses.Add(1)
+	pc, _, err := m.playerContextHeld(ctx, videoID)
+	if err != nil {
+		return browser.MintResult{}, false, err
+	}
+	if pc.POToken == "" {
+		return browser.MintResult{}, false, fmt.Errorf("minter: the context for the video carried no stream token")
+	}
+	return contentToken(pc.POToken, videoID), false, nil
 }
 
 // mintOnReplacement mints binding on the session ensure publishes next, for a
@@ -1678,36 +1729,42 @@ func (m *Minter) mintOnReplacement(ctx context.Context, binding string) (browser
 // Successful contexts are not cached because their URLs contain a short-lived
 // nonce. Terminal unplayable errors are cached briefly (see recordUnplayable).
 func (m *Minter) PlayerContext(ctx context.Context, videoID string) (browser.PlayerContext, uint64, error) {
-	// A known-unplayable video fails before mintMu and the session, so a consumer
-	// retrying a 502 (or a malicious caller) cannot force repeated relaunches.
-	if err := m.negCacheGet(videoID); err != nil {
-		m.metrics.PlayerContextNegativeCacheHits.Add(1)
-		m.log.Debug("minter: player-context refused from the negative cache", "video_id", videoID)
+	if err := m.knownUnplayable(videoID); err != nil {
 		return browser.PlayerContext{}, 0, err
 	}
-
 	defer m.holdPage()() // one page, so player-context calls serialize with mints
+	return m.playerContextHeld(ctx, videoID)
+}
 
+// knownUnplayable answers a video the negative cache holds. It runs before
+// mintMu and the session, so a consumer retrying a 502 (or a malicious caller)
+// cannot force repeated relaunches.
+func (m *Minter) knownUnplayable(videoID string) error {
+	err := m.negCacheGet(videoID)
+	if err != nil {
+		m.metrics.PlayerContextNegativeCacheHits.Add(1)
+		m.log.Debug("minter: player-context refused from the negative cache", "video_id", videoID)
+	}
+	return err
+}
+
+// playerContextHeld is PlayerContext past the negative cache. The caller holds
+// the page.
+func (m *Minter) playerContextHeld(ctx context.Context, videoID string) (browser.PlayerContext, uint64, error) {
 	sess, gen, err := m.refreshStreamingSession(ctx)
 	if err != nil {
 		return browser.PlayerContext{}, 0, err
 	}
 
-	// Prove the session, then keep the context clear of the last mint or proof.
-	// Both follow refreshStreamingSession, which may have relaunched and
-	// pre-minted, and ensureProven may relaunch too, so use the pair it returns.
+	// Prove the session first. ensureProven may relaunch, as
+	// refreshStreamingSession may have, so use the pair it returns.
 	sess, gen, err = m.ensureProven(ctx, sess, gen, "player-context")
 	if err != nil {
 		return browser.PlayerContext{}, gen, err
 	}
-	if err := m.waitBeforeEstablish(ctx, "player-context"); err != nil {
-		return browser.PlayerContext{}, gen, err
-	}
 	pc, err := sess.PlayerContext(ctx, videoID)
-	m.markPlayback() // any attempt, successful or not, arms the mint gate.
 	if err == nil {
-		m.metrics.PlayerContexts.Add(1)
-		return pc, gen, nil
+		return m.playerContextServed(videoID, pc, gen)
 	}
 	// A browser that died under the request is already retired, and its failure
 	// is not counted, retried, or escalated. A departed caller gets no
@@ -1716,9 +1773,13 @@ func (m *Minter) PlayerContext(ctx context.Context, videoID string) (browser.Pla
 		return m.playerContextOnReplacement(ctx, videoID)
 	}
 	// A bot check is about the identity, not the video and not the page, so it
-	// skips the in-place retry that would meet the same wall.
+	// skips the in-place retry that would meet the same wall. So does a refused
+	// attestation, whose session is retired even for a caller who has left.
 	if ctx.Err() == nil && errors.Is(err, browser.ErrBotCheck) {
 		return m.playerContextBotChecked(ctx, videoID, gen, err)
+	}
+	if errors.Is(err, browser.ErrAttestationRefused) {
+		return m.playerContextRefused(ctx, videoID, gen, err)
 	}
 	if m.playerContextStop(ctx, videoID, err) { // terminal or canceled: don't escalate.
 		return browser.PlayerContext{}, gen, err
@@ -1730,20 +1791,18 @@ func (m *Minter) PlayerContext(ctx context.Context, videoID string) (browser.Pla
 	// above, so only a deliberate retirement reaches this skip.
 	if !m.isSuperseded(sess, gen) {
 		m.log.Warn("minter: player-context failed; retrying on same session", "gen", gen, "err", err)
-		if err := m.waitBeforeEstablish(ctx, "player-context"); err != nil {
-			return browser.PlayerContext{}, gen, err
-		}
 		pc, err = sess.PlayerContext(ctx, videoID)
-		m.markPlayback()
 		if err == nil {
-			m.metrics.PlayerContexts.Add(1)
-			return pc, gen, nil
+			return m.playerContextServed(videoID, pc, gen)
 		}
 		if m.playerContextDied(ctx, sess, gen, err) {
 			return m.playerContextOnReplacement(ctx, videoID)
 		}
 		if ctx.Err() == nil && errors.Is(err, browser.ErrBotCheck) {
 			return m.playerContextBotChecked(ctx, videoID, gen, err)
+		}
+		if errors.Is(err, browser.ErrAttestationRefused) {
+			return m.playerContextRefused(ctx, videoID, gen, err)
 		}
 		if m.playerContextStop(ctx, videoID, err) {
 			return browser.PlayerContext{}, gen, err
@@ -1811,11 +1870,14 @@ func (m *Minter) playerContextOnReplacement(ctx context.Context, videoID string)
 	if err != nil {
 		return browser.PlayerContext{}, gen, err
 	}
-	if err := m.waitBeforeEstablish(ctx, "player-context"); err != nil {
-		return browser.PlayerContext{}, gen, err
-	}
+	return m.playerContextOnProven(ctx, sess, gen, videoID)
+}
+
+// playerContextOnProven serves videoID from a replacement session that has
+// just proved, the last step for a request whose own session is gone. A
+// failure here ends the request: it is not retried or replaced again.
+func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, gen uint64, videoID string) (browser.PlayerContext, uint64, error) {
 	pc, err := sess.PlayerContext(ctx, videoID)
-	m.markPlayback()
 	if err != nil {
 		// A departed or timed-out caller is not a player-context failure, as in
 		// playerContextStop and mintOnReplacement.
@@ -1827,6 +1889,12 @@ func (m *Minter) playerContextOnReplacement(ctx context.Context, videoID string)
 			m.recordUnplayable(videoID, err)
 			return browser.PlayerContext{}, gen, err
 		}
+		// A replacement refused after it proved is retired, so the next request
+		// starts on a fresh identity instead of meeting the refusal again. Its
+		// proof just ended the streak, so this refusal earns no wait to pass on.
+		if errors.Is(err, browser.ErrAttestationRefused) {
+			m.retireRefused(gen, "player-context", err)
+		}
 		// A walled replacement opens the cool-down but claims no window: this
 		// request is already on its one replacement.
 		if errors.Is(err, browser.ErrBotCheck) {
@@ -1837,8 +1905,56 @@ func (m *Minter) playerContextOnReplacement(ctx context.Context, videoID string)
 		}
 		return browser.PlayerContext{}, gen, fmt.Errorf("minter: player-context failed after relaunch: %w", err)
 	}
+	return m.playerContextServed(videoID, pc, gen)
+}
+
+// playerContextRefused answers a context YouTube refused on a session that had
+// proved. The session is re-rolled as a refused proof is, and the request is
+// served from the one that proves. A caller who has left or run out its budget
+// is no player-context failure, as in playerContextStop, but the verdict
+// stands: reroll retires the session before it answers the context.
+func (m *Minter) playerContextRefused(ctx context.Context, videoID string, gen uint64, err error) (browser.PlayerContext, uint64, error) {
+	if ctx.Err() == nil {
+		m.metrics.PlayerContextFailures.Add(1)
+	}
+	sess, gen, err := m.reroll(ctx, gen, "player-context", err)
+	if err != nil {
+		return browser.PlayerContext{}, gen, err
+	}
+	return m.playerContextOnProven(ctx, sess, gen, videoID)
+}
+
+// playerContextServed counts a served context and caches its token, so a
+// consumer that asks /get_pot for its stream token gets the one the context
+// was proved with. The token is cached under the video, and under the
+// context's visitor data too: a consumer of the older contract asks for its
+// stream token by that binding and names no video, so it is answered with the
+// newest context's.
+func (m *Minter) playerContextServed(videoID string, pc browser.PlayerContext, gen uint64) (browser.PlayerContext, uint64, error) {
 	m.metrics.PlayerContexts.Add(1)
+	if pc.POToken == "" {
+		return pc, gen, nil
+	}
+	res := contentToken(pc.POToken, videoID)
+	m.mu.Lock()
+	m.cachePutLocked(cacheKey(scopeGVS, videoID), res, gen)
+	if pc.VisitorData != "" {
+		m.cachePutLocked(cacheKey(scopeGVS, pc.VisitorData), res, gen)
+	}
+	m.mu.Unlock()
 	return pc, gen, nil
+}
+
+// contentToken wraps a token the page's own player minted for videoID.
+func contentToken(token, videoID string) browser.MintResult {
+	return browser.MintResult{
+		Kind:       KindPage,
+		Token:      token,
+		TokenLen:   len(token),
+		Identifier: videoID,
+		Lifetime:   int(contentTokenLifetime / time.Second),
+		ExpiresAt:  time.Now().Add(contentTokenLifetime),
+	}
 }
 
 // playerContextDied reports whether the ladder should hand this attempt the
@@ -2088,10 +2204,8 @@ func (m *Minter) cachePutLocked(key string, res browser.MintResult, gen uint64) 
 // refreshes a stale or reported-degraded session so the consumer adopts a fresh
 // identity. It runs the proof gate PlayerContext uses (cool-down, one relaunch
 // per streak, deadline handling, unproven_rejections), so a session that cannot
-// prove is refused rather than exported. No separation wait applies: the window
-// keeps a served context's establishment away from a mint, and the proof itself
-// is harmless (see ensureProven). The startup self-test normally proves the
-// session first, so this costs nothing.
+// prove is refused rather than exported. The startup self-test normally proves
+// the session first, so this costs nothing.
 func (m *Minter) SessionSnapshot(ctx context.Context) (browser.Identity, []*http.Cookie, uint64, error) {
 	defer m.holdPage()()
 	// A session lost after its proof, while its cookies are read, is replaced
@@ -2148,8 +2262,9 @@ func failHealth(gen uint64, err error) (HealthSnapshot, bool, error) {
 }
 
 // noSession is Health's answer when no session is live. A tenant whose last
-// launch failed says so, with the failure in the error, so a daemon YouTube
-// refuses does not read like one that is only idle.
+// launch failed, or whose last session YouTube refused, says so, with the
+// failure in the error, so a daemon YouTube refuses does not read like one
+// that is only idle.
 //
 // It is benign whatever failed, a fault in the browser included. A launch that
 // failed is history, not something this probe observed, and on an idle daemon
@@ -2161,13 +2276,16 @@ func (m *Minter) noSession() (HealthSnapshot, bool, error) {
 		ConsecutiveLaunchFailures: m.launchFailStreak,
 		LaunchRetryAfterSecs:      ceilSeconds(m.launchWaitLocked(time.Now())),
 	}
-	cause := m.launchFailCause
+	cause, refused := m.launchFailCause, m.refusedCause
 	m.mu.Unlock()
-	if cause == nil {
-		return snap, false, ErrNoSession
-	}
 	// %v: a health report must not route on the failure it quotes.
-	return snap, false, fmt.Errorf("%w: the last session launch failed: %v", ErrNoSession, cause)
+	switch {
+	case cause != nil:
+		return snap, false, fmt.Errorf("%w: the last session launch failed: %v", ErrNoSession, cause)
+	case refused != nil:
+		return snap, false, fmt.Errorf("%w: the last session was retired: %v", ErrNoSession, refused)
+	}
+	return snap, false, ErrNoSession
 }
 
 // isSuperseded reports whether the live session or generation changed since
@@ -2310,7 +2428,9 @@ func (m *Minter) healthSnapshot(sess minterSession, gen uint64) HealthSnapshot {
 // SelfTest mints a GVS token for the current identity if attestation did not
 // cache one, then attempts full-length establishment. It retries a failed mint
 // in place without the relaunch ladder and returns a persistent failure; a
-// failed proof is logged and retried by the first endpoint that needs it.
+// failed proof is logged and retried by the first endpoint that needs it. A
+// session YouTube refuses is re-rolled, and a replacement that fails to launch
+// is returned as a first launch that failed is.
 func (m *Minter) SelfTest(ctx context.Context) error {
 	defer m.holdPage()()
 	sess, gen, err := m.ensure(ctx)
@@ -2345,25 +2465,33 @@ func (m *Minter) SelfTest(ctx context.Context) error {
 			return fmt.Errorf("%w after %d attempts: %w", ErrSelfTestMint, selfTestMintAttempts, mintErr)
 		}
 		m.metrics.Mints.Add(1)
-		m.markMinted()
 		m.recordGrant(gen, res.ExpiresAt)
 		// Cache under both scopes, as the pre-mint does.
 		m.cachePut(cacheKey("gvs", vd), res, gen)
 		m.cachePut(cacheKey("pot", vd), res, gen)
 	}
 
-	// The proof playback right after the startup mint is measured harmless, so it
-	// is not held back; only a consumer's own context is. A session that already
-	// proved (a rerun) is skipped: EnsureEstablished would play nothing, and
-	// marking a proof would move the separation anchor for no reason.
+	// A session that already proved (a rerun) plays nothing.
 	if !sess.Established() {
 		err := sess.EnsureEstablished(ctx)
-		// Any attempt, successful or not, arms the mint gate: see markPlayback.
-		m.markPlayback()
 		switch {
 		case err == nil:
 			m.markProved()
 			m.log.Info("minter: self-test streaming proof passed", "gen", gen)
+		case errors.Is(err, browser.ErrAttestationRefused):
+			// Re-rolled here, so the daemon starts serving on a session that
+			// proved rather than leaving the first request to find one.
+			_, newGen, rerr := m.reroll(ctx, gen, whatSelfTest, err)
+			switch {
+			case rerr == nil:
+				m.log.Info("minter: self-test streaming proof passed on a fresh identity", "gen", newGen)
+			case ctx.Err() != nil, errors.Is(rerr, ErrUnproven), errors.Is(rerr, browser.ErrBotCheck):
+				m.log.Warn("minter: self-test proved no fresh identity; a later /session or /player-context request will retry", "err", rerr)
+			default:
+				// The replacement never launched, and a launch that failed is
+				// the caller's to answer, as the first one's is above.
+				return rerr
+			}
 		case errors.Is(err, browser.ErrBotCheck):
 			// No cool-down for a bot check at boot: a walled daemon would refuse its
 			// first requests without ever trying a fresh identity. With no record the
@@ -2393,9 +2521,9 @@ var lifetimeCounterKeys = []string{
 	"player_context_failures",
 	"player_context_negative_cache_hits",
 	"status2_rejections",
-	"separation_waits",
 	"unproven_rejections",
 	"bot_checks",
+	"attestation_refusals",
 	"unrecognized_login_refusals",
 	"crashes",
 	"probe_failures",
@@ -2427,9 +2555,9 @@ func (m *Minter) counterValues() map[string]int64 {
 		"player_context_failures":               m.metrics.PlayerContextFailures.Load(),
 		"player_context_negative_cache_hits":    m.metrics.PlayerContextNegativeCacheHits.Load(),
 		"status2_rejections":                    m.metrics.Status2Rejections.Load(),
-		"separation_waits":                      m.metrics.SeparationWaits.Load(),
 		"unproven_rejections":                   m.metrics.UnprovenRejections.Load(),
 		"bot_checks":                            m.metrics.BotChecks.Load(),
+		"attestation_refusals":                  m.metrics.AttestationRefusals.Load(),
 		"unrecognized_login_refusals":           m.metrics.UnrecognizedLoginRefusals.Load(),
 		"crashes":                               m.metrics.Crashes.Load(),
 		"probe_failures":                        m.metrics.ProbeFailures.Load(),

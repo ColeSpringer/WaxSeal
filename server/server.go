@@ -48,13 +48,6 @@ type Config struct {
 	// interval. A non-positive value uses minter.DefaultReportDebounce.
 	ReportDebounce time.Duration
 
-	// MintSeparation, when positive, overrides for every tenant the spacing kept
-	// between an in-page mint and a context establishment. Otherwise each tenant
-	// reads WAXSEAL_MINT_SEPARATION (default 12s), logging and ignoring a value
-	// that is not a positive duration. The server command parses the variable
-	// itself, so a bad value stops startup, and passes the result here.
-	MintSeparation time.Duration
-
 	// IdleTimeout closes a tenant's browser session once no request has used it
 	// for this long, and Chromium itself once that is true of every tenant; the
 	// request that next needs a session launches both again. Probes, metrics
@@ -129,7 +122,7 @@ func NewWithContext(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	tenants := minter.NewTenants(pool, cfg.Video, cfg.TenantKeys, opts, cfg.StreamingMaxAge, cfg.ReportDebounce, cfg.MintSeparation)
+	tenants := minter.NewTenants(pool, cfg.Video, cfg.TenantKeys, opts, cfg.StreamingMaxAge, cfg.ReportDebounce)
 	tenants.CloseIdleAfter(cfg.IdleTimeout)
 	s := &Server{
 		tenants:       tenants,
@@ -290,6 +283,7 @@ func (s *Server) handleGetPot(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ContentBinding string `json:"content_binding"`
 		Scope          string `json:"scope"`
+		BypassCache    bool   `json:"bypass_cache"`
 	}
 	// Lenient: /get_pot is the bgutil-compatible endpoint, so a generic yt-dlp
 	// client's extra fields are ignored rather than rejected.
@@ -297,7 +291,7 @@ func (s *Server) handleGetPot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.ContentBinding == "" {
-		writeErr(w, http.StatusBadRequest, CodeInvalidRequest, "content_binding is required (the video_id for player, or the visitor_data for gvs)")
+		writeErr(w, http.StatusBadRequest, CodeInvalidRequest, "content_binding is required (a video_id, or visitor_data for a session-bound token)")
 		return
 	}
 	if len(req.ContentBinding) > browser.MaxContentBindingBytes {
@@ -324,9 +318,26 @@ func (s *Server) handleGetPot(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), requestProcessTimeout)
 	defer cancel()
-	res, cached, err := m.Mint(ctx, scope, req.ContentBinding)
+	var res browser.MintResult
+	var cached bool
+	var err error
+	if req.BypassCache {
+		res, err = m.MintFresh(ctx, scope, req.ContentBinding)
+	} else {
+		res, cached, err = m.Mint(ctx, scope, req.ContentBinding)
+	}
 	if err != nil {
 		if s.writeCtxErr(w, r, ctx, label) {
+			return
+		}
+		// A video-bound stream token comes from the page playing the video, so
+		// it can meet the verdict /player-context does, and answers as it does.
+		if errors.Is(err, browser.ErrUnplayable) {
+			status := ""
+			if ue, ok := errors.AsType[*browser.UnplayableError](err); ok {
+				status = ue.Status
+			}
+			writeErrDetails(w, http.StatusUnprocessableEntity, CodeVideoUnavailable, err.Error(), status)
 			return
 		}
 		writeRefusal(w, http.StatusBadGateway, CodeMintFailed, "mint failed: "+err.Error(), err)
@@ -1054,8 +1065,8 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty,
 	}
 	// Only /report is strict: a typo'd key beside its optional fields (video_id,
 	// reason) would otherwise vanish. /get_pot stays lenient for bgutil and
-	// yt-dlp interop, since yt-dlp POSTs extra fields (proxy, bypass_cache,
-	// source_address, ...). /player-context stays lenient because its one field
+	// yt-dlp interop, since yt-dlp POSTs extra fields (proxy, source_address,
+	// ...). /player-context stays lenient because its one field
 	// is required, so a typo already fails, and leniency keeps the query fallback.
 	if strictFields {
 		// encoding/json matches names case-insensitively, so DisallowUnknownFields

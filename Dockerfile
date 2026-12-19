@@ -36,7 +36,7 @@ FROM debian:trixie-slim
 # when the list goes stale. Fix the list, not the checks.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      chromium fonts-liberation ca-certificates tini \
+      chromium fonts-liberation ca-certificates tini tzdata \
  && dpkg --purge --force-depends libgl1-mesa-dri mesa-libgallium libllvm19 libz3-4 \
  && for pat in 'libLLVM*.so*' 'libgallium*.so*' 'libz3*.so*'; do \
       if ls /usr/lib/*/$pat >/dev/null 2>&1; then \

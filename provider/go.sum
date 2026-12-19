@@ -4,8 +4,8 @@ github.com/colespringer/waxflow v0.0.0-20261213001029-6ddab6013769 h1:xN/F4Ia7eH
 github.com/colespringer/waxflow v0.0.0-20261213001029-6ddab6013769/go.mod h1:8mAo9F494kAckHAdJRd6xQa3xJsjOYhy+6C096s1ans=
 github.com/colespringer/waxlabel v1.13.1 h1:q98KV1ypoKyOHkoGTj3d5bVMhChKVwjPvjjtIIdvEpw=
 github.com/colespringer/waxlabel v1.13.1/go.mod h1:3oPuyBo4NNl3ZlXUfgja2lX+34OjwMnBjPgY/kOlVTw=
-github.com/colespringer/waxtap/v3 v3.8.0 h1:lTE+n8lG/aRmYEZoGt90LnhUIQPiiPgJnmJ+sOaJ9rc=
-github.com/colespringer/waxtap/v3 v3.8.0/go.mod h1:XnM5A7PQmLbde6Em39NSboSDdJKNi90aTa0jkFovciM=
+github.com/colespringer/waxtap/v3 v3.8.1 h1:1fXK9Va9hsh9sOjfIm/u9ewn37RyrzmLY/+96/t4Qu8=
+github.com/colespringer/waxtap/v3 v3.8.1/go.mod h1:XnM5A7PQmLbde6Em39NSboSDdJKNi90aTa0jkFovciM=
 github.com/dlclark/regexp2/v2 v2.12.0 h1:GsCgDZZeHluUDHASr2yqQonZk4Tma5LFmLH9CSsFFEE=
 github.com/dlclark/regexp2/v2 v2.12.0/go.mod h1:avUrQvPaLz2DrFNHJF0taWAFFX2C1GMSSoeiqFjcBmU=
 github.com/dop251/goja v0.0.0-20261103214539-f5d1d0025744 h1:E95O+lUt1eHHU9WgkxVbJPYS+G44BQj0aukJqucNScw=

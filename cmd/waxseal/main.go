@@ -49,7 +49,11 @@ func newRootCmd() *cobra.Command {
 		Long: "WaxSeal mints YouTube PO tokens from a real headless Chromium.\n" +
 			"With no subcommand, it runs the bgutil-compatible one-shot mode and prints\n" +
 			"the token as JSON on the last stdout line. Failures print {} and exit\n" +
-			"nonzero. For yt-dlp, prefer `waxseal server`.",
+			"nonzero. For yt-dlp, prefer `waxseal server`.\n\n" +
+			"The one-shot token comes from WaxSeal's own attestation, which YouTube\n" +
+			"honors on a stream only for its first minute. The token to stream a video\n" +
+			"with is the po_token of its streaming context: see `waxseal player-context`\n" +
+			"and the server's /player-context and /get_pot.",
 		Version: version,
 		Args:    cobra.NoArgs,
 		RunE:    func(cmd *cobra.Command, _ []string) error { return runGenerate(cmd, &g) },

@@ -32,6 +32,7 @@ func TestPlayerContextCollectsGarbageOnceThePageIsQuiet(t *testing.T) {
 	s := newFakeSession(page)
 	s.timing.gcDelay = gcTestDelay
 	s.establishedStreaming = true
+	sawStreamRequest(s, "vid", testToken, 0)
 
 	for range 3 {
 		if _, err := s.PlayerContext(context.Background(), "vid"); err != nil {

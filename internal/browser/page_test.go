@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,12 @@ type fakePageState struct {
 	navigated  []string
 	crash      string
 	collected  int // CollectGarbage calls
+
+	// What WatchRequests hands back: watchErr fails it, requests is the channel
+	// a test feeds (made on first use), and watchStops counts the stop calls.
+	watchErr   error
+	requests   chan cdp.RequestEvent
+	watchStops int
 
 	// wantVideoID, when set, makes Eval fail any load or extract call that names a
 	// different video instead of handing it the canned payload (see fakeCall).
@@ -204,6 +211,31 @@ func (p fakePage) CollectGarbage() error {
 	return nil
 }
 
+// WatchRequests hands back the scripted request channel. A test that never
+// feeds it has a page whose player made no stream request.
+func (p fakePage) WatchRequests(string, int) (<-chan cdp.RequestEvent, func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.watchErr != nil {
+		return nil, nil, p.watchErr
+	}
+	if p.requests == nil {
+		p.requests = make(chan cdp.RequestEvent, 16)
+	}
+	return p.requests, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.watchStops++
+	}, nil
+}
+
+// watchStopCount reports how many times the request watch was stopped.
+func (p fakePage) watchStopCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.watchStops
+}
+
 // collectionCount reports how many times the page's heap was collected.
 func (p fakePage) collectionCount() int {
 	p.mu.Lock()
@@ -272,13 +304,49 @@ func fastTiming() timing {
 		stallWindow:        40 * time.Millisecond,
 		hardTimeout:        2 * time.Second,
 		gcDelay:            20 * time.Millisecond,
+		tokenWait:          30 * time.Millisecond,
 	}
 }
 
-// newFakeSession returns a session driving page with fastTiming and a discarding
-// logger.
+// newFakeSession returns a session driving page with fastTiming, a discarding
+// logger, and a stream watch a test feeds through sawStreamRequest.
 func newFakeSession(page fakePage) *Session {
-	return &Session{page: page, log: slog.New(slog.DiscardHandler), timing: fastTiming()}
+	return &Session{page: page, log: slog.New(slog.DiscardHandler), timing: fastTiming(), streams: newStreamWatch()}
+}
+
+// streamURL is the stream URL establishedPayload reports for videoID.
+func streamURL(videoID string) string {
+	return "https://r1.googlevideo.com/videoplayback?id=" + videoID
+}
+
+// testToken is an attested PO token as the player sends it: a protobuf whose
+// payload is field 6.
+var testToken = append([]byte{0x32, 0x04}, "tokn"...)
+
+// coldStartToken is what the player sends before the page has attested.
+var coldStartToken = []byte{0x22, 0x08, 1, 2, 3, 4, 5, 6, 7, 8}
+
+// sabrRequest builds the part of a stream request body the watch reads: a
+// StreamerContext carrying token.
+func sabrRequest(token []byte) []byte {
+	ctx := append([]byte{0x12, byte(len(token))}, token...)   // StreamerContext.po_token (2)
+	return append([]byte{0x9a, 0x01, byte(len(ctx))}, ctx...) // streamer_context (19)
+}
+
+// protectionResponse builds a media-less stream response carrying status.
+func protectionResponse(status byte) []byte {
+	return []byte{58, 2, 0x08, status} // UMP part 58: StreamProtectionStatus{status}
+}
+
+// sawStreamRequest tells s's watch the player sent a stream request for
+// videoID carrying token, and, when status is not zero, that YouTube answered
+// it with that stream protection status and no media.
+func sawStreamRequest(s *Session, videoID string, token []byte, status byte) {
+	id := fmt.Sprintf("req-%s-%d", videoID, len(token))
+	s.streams.observe(cdp.RequestEvent{Kind: cdp.RequestSent, RequestID: id, URL: streamURL(videoID), PostData: sabrRequest(token)})
+	if status != 0 {
+		s.streams.observe(cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: id, Body: protectionResponse(status)})
+	}
 }
 
 // establishedPayload is what the extract snippet returns once the video has
@@ -288,7 +356,7 @@ func establishedPayload(videoID string, lengthSeconds int) map[string]any {
 		"playability_status":              "OK",
 		"video_id_match":                  true,
 		"player_url":                      "https://www.youtube.com/s/player/abc/base.js",
-		"server_abr_streaming_url":        "https://r1.googlevideo.com/videoplayback?id=" + videoID,
+		"server_abr_streaming_url":        streamURL(videoID),
 		"video_playback_ustreamer_config": "cfg",
 		"visitor_data":                    "VD",
 		"client_version":                  "2.x",
@@ -751,6 +819,130 @@ func TestConfirmPastCapStallIsUnconfirmed(t *testing.T) {
 	}
 }
 
+// A refused attestation ends the confirm at once: the buffer never fills on a
+// refused session, and waiting out the stall window would only delay the fresh
+// identity that answers it.
+func TestConfirmPastCapStopsOnARefusedAttestation(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{
+		playerBufferedJS: {jsStringified(t, bufferedPayload(100, 20, false))},
+	})
+	s := newFakeSession(page)
+	s.timing.stallWindow = time.Minute // a stall verdict would fail the test by timing out
+	s.timing.confirmBudget = time.Minute
+	sawStreamRequest(s, "vid", testToken, protectionRequired)
+
+	start := time.Now()
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeAttestationRefused {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeAttestationRefused)
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("the refusal took %v to report, want the first poll", waited)
+	}
+	if !strings.Contains(probe.Reason, "attestation required") {
+		t.Errorf("reason = %q, want YouTube's answer named", probe.Reason)
+	}
+	if err := confirmError(probe); !errors.Is(err, ErrAttestationRefused) {
+		t.Errorf("confirmError = %v, want ErrAttestationRefused", err)
+	}
+}
+
+// The refusal is read under the stream URL the player is on now as well as the
+// one the load began on, since the player can move mid-playback.
+func TestConfirmPastCapReadsARefusalOnTheCurrentStreamURL(t *testing.T) {
+	sample := bufferedPayload(100, 20, false)
+	sample["abr_url"] = streamURL("moved")
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsStringified(t, sample)}})
+	s := newFakeSession(page)
+	s.timing.stallWindow = time.Minute
+	s.timing.confirmBudget = time.Minute
+	sawStreamRequest(s, "moved", testToken, protectionRequired)
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeAttestationRefused {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeAttestationRefused)
+	}
+}
+
+// A cold-start token refused past the preview says only that the page has not
+// attested yet, so the confirm keeps waiting, and a sample that then clears
+// the target is accepted.
+func TestConfirmPastCapWaitsOutAColdStartRefusal(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{
+		playerBufferedJS: {
+			jsStringified(t, bufferedPayload(100, 20, false)),
+			jsStringified(t, bufferedPayload(100, 20, false)),
+			jsStringified(t, bufferedPayload(103, 140, true)),
+		},
+	})
+	s := newFakeSession(page)
+	sawStreamRequest(s, "vid", coldStartToken, protectionRequired)
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeFullLength {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeFullLength)
+	}
+}
+
+// A stall on a page that never attested says so, since the stall alone reads
+// like a slow network.
+func TestConfirmPastCapStallNamesAColdStartToken(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{
+		playerBufferedJS: {jsStringified(t, bufferedPayload(100, 20, false))},
+	})
+	s := newFakeSession(page)
+	sawStreamRequest(s, "vid", coldStartToken, protectionRequired)
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "cold-start token") {
+		t.Fatalf("outcome = %q, reason = %q, want a stall that names the cold-start token", probe.Outcome, probe.Reason)
+	}
+}
+
+// The session proof hands a refusal up as ErrAttestationRefused and leaves the
+// session unestablished.
+func TestEnsureEstablishedReturnsARefusedAttestation(t *testing.T) {
+	page := newFakePageFor("long", map[string][]fakeStep{
+		playerContextExtractJS: {jsStringified(t, establishedPayload("long", 635))},
+		playerBufferedJS:       {jsStringified(t, bufferedPayload(100, 20, false))},
+	})
+	s := newFakeSession(page)
+	s.landingVideo = "long"
+	s.timing.stallWindow = time.Minute
+	sawStreamRequest(s, "long", testToken, protectionRequired)
+
+	err := s.EnsureEstablished(context.Background())
+	if !errors.Is(err, ErrAttestationRefused) {
+		t.Fatalf("EnsureEstablished = %v, want ErrAttestationRefused", err)
+	}
+	if s.Established() {
+		t.Error("a refused session was marked established")
+	}
+	if last, _ := s.LastProof(); last.Outcome != OutcomeAttestationRefused {
+		t.Errorf("LastProof outcome = %q, want %q", last.Outcome, OutcomeAttestationRefused)
+	}
+	// The other candidates would meet the same verdict, so none is tried.
+	if got := page.evalCount(playerLoadJS); got != 1 {
+		t.Errorf("loaded %d videos, want only the landing video", got)
+	}
+}
+
 // A seek that returns false is a page that could not run the confirm at all.
 // That stays confirm-unavailable so the minter can relaunch, rather than being
 // read as a capped stream.
@@ -1163,10 +1355,14 @@ func TestSessionPlayerContextFromFakePage(t *testing.T) {
 	s := newFakeSession(page)
 	// Skip the once-per-session proof: this test is about the metadata path.
 	s.establishedStreaming = true
+	sawStreamRequest(s, "vid", testToken, 0)
 
 	pc, err := s.PlayerContext(context.Background(), "vid")
 	if err != nil {
 		t.Fatalf("PlayerContext: %v", err)
+	}
+	if want := base64.URLEncoding.EncodeToString(testToken); pc.POToken != want {
+		t.Errorf("po_token = %q, want the player's own token %q", pc.POToken, want)
 	}
 	if pc.ChannelID != "UCabc" || pc.Description != "a description" || pc.PublishDate != "2015-04-10T00:00:00-07:00" {
 		t.Errorf("metadata = %+v", pc)
@@ -1187,6 +1383,7 @@ func TestSessionPlayerContextFromFakePage(t *testing.T) {
 		})
 		s := newFakeSession(page)
 		s.establishedStreaming = true
+		sawStreamRequest(s, "vid", testToken, 0)
 		s.id = Identity{UserAgent: "Mozilla/5.0 (test)", ClientVersion: "2.captured", VisitorData: "VD"}
 
 		pc, err := s.PlayerContext(context.Background(), "vid")
@@ -1208,6 +1405,7 @@ func TestSessionPlayerContextFromFakePage(t *testing.T) {
 		})
 		s := newFakeSession(page)
 		s.establishedStreaming = true
+		sawStreamRequest(s, "vid", testToken, 0)
 		s.id = Identity{UserAgent: "Mozilla/5.0 (test)", ClientVersion: "2.captured"}
 
 		pc, err := s.PlayerContext(context.Background(), "vid")
@@ -1228,6 +1426,7 @@ func TestSessionPlayerContextFromFakePage(t *testing.T) {
 		})
 		s := newFakeSession(page)
 		s.establishedStreaming = true
+		sawStreamRequest(s, "vid", testToken, 0)
 
 		pc, err := s.PlayerContext(context.Background(), "vid")
 		if err != nil {
@@ -1245,6 +1444,151 @@ func TestSessionPlayerContextFromFakePage(t *testing.T) {
 		}
 		if !strings.Contains(string(encoded), `"thumbnails":[]`) {
 			t.Errorf("encoded context = %s, want thumbnails as []", encoded)
+		}
+	})
+}
+
+// A context is only streamable with the token the player sent for it, so one
+// the watch never saw is incomplete, not served bare.
+func TestSessionPlayerContextNeedsThePlayersToken(t *testing.T) {
+	newPage := func() fakePage {
+		return newFakePageFor("vid", map[string][]fakeStep{
+			playerContextExtractJS: {jsStringified(t, establishedPayload("vid", 635))},
+			playerBufferedJS:       {jsStringified(t, bufferedPayload(103, 140, true))},
+		})
+	}
+	t.Run("no stream request seen", func(t *testing.T) {
+		s := newFakeSession(newPage())
+		s.establishedStreaming = true
+		if _, err := s.PlayerContext(context.Background(), "vid"); !errors.Is(err, ErrIncompleteContext) {
+			t.Fatalf("PlayerContext = %v, want ErrIncompleteContext", err)
+		}
+	})
+	t.Run("only a cold-start token seen", func(t *testing.T) {
+		s := newFakeSession(newPage())
+		s.establishedStreaming = true
+		sawStreamRequest(s, "vid", coldStartToken, 0)
+		if _, err := s.PlayerContext(context.Background(), "vid"); !errors.Is(err, ErrIncompleteContext) {
+			t.Fatalf("PlayerContext = %v, want ErrIncompleteContext", err)
+		}
+	})
+	t.Run("another video's token is not this one's", func(t *testing.T) {
+		s := newFakeSession(newPage())
+		s.establishedStreaming = true
+		sawStreamRequest(s, "other", testToken, 0)
+		if _, err := s.PlayerContext(context.Background(), "vid"); !errors.Is(err, ErrIncompleteContext) {
+			t.Fatalf("PlayerContext = %v, want ErrIncompleteContext", err)
+		}
+	})
+	t.Run("the token arrives while the context waits", func(t *testing.T) {
+		s := newFakeSession(newPage())
+		s.establishedStreaming = true
+		s.timing.tokenWait = 5 * time.Second
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			sawStreamRequest(s, "vid", testToken, 0)
+		}()
+		pc, err := s.PlayerContext(context.Background(), "vid")
+		if err != nil {
+			t.Fatalf("PlayerContext: %v", err)
+		}
+		if pc.POToken == "" {
+			t.Error("po_token is empty")
+		}
+	})
+}
+
+// After a confirm the context is re-read and can name a newer stream URL than
+// the one the player's requests went out on. The token is found under either.
+func TestSessionPlayerContextFindsTheTokenUnderTheEstablishedURL(t *testing.T) {
+	moved := establishedPayload("vid", 635)
+	moved["server_abr_streaming_url"] = streamURL("vid-after-confirm")
+	page := newFakePageFor("vid", map[string][]fakeStep{
+		playerContextExtractJS: {
+			jsStringified(t, establishedPayload("vid", 635)), // establish
+			jsStringified(t, moved),                          // the re-read
+		},
+		playerBufferedJS: {jsStringified(t, bufferedPayload(103, 140, true))},
+	})
+	s := newFakeSession(page)
+	s.establishedStreaming = true
+	sawStreamRequest(s, "vid", testToken, 0)
+
+	pc, err := s.PlayerContext(context.Background(), "vid")
+	if err != nil {
+		t.Fatalf("PlayerContext: %v", err)
+	}
+	if pc.ServerAbrStreamingURL != streamURL("vid-after-confirm") {
+		t.Fatalf("stream URL = %q, want the re-read one", pc.ServerAbrStreamingURL)
+	}
+	if want := base64.URLEncoding.EncodeToString(testToken); pc.POToken != want {
+		t.Errorf("po_token = %q, want %q", pc.POToken, want)
+	}
+}
+
+// A context YouTube refuses mid-confirm is the session's verdict, not a
+// status-2 timing miss.
+func TestSessionPlayerContextReturnsARefusedAttestation(t *testing.T) {
+	page := newFakePageFor("vid", map[string][]fakeStep{
+		playerContextExtractJS: {jsStringified(t, establishedPayload("vid", 635))},
+		playerBufferedJS:       {jsStringified(t, bufferedPayload(100, 20, false))},
+	})
+	s := newFakeSession(page)
+	s.establishedStreaming = true
+	s.timing.stallWindow = time.Minute
+	sawStreamRequest(s, "vid", testToken, protectionRequired)
+
+	_, err := s.PlayerContext(context.Background(), "vid")
+	if !errors.Is(err, ErrAttestationRefused) || errors.Is(err, ErrStatus2Unconfirmed) {
+		t.Fatalf("PlayerContext = %v, want ErrAttestationRefused alone", err)
+	}
+}
+
+// prepare starts the stream watch before it navigates, feeds the session from
+// it, and ends it itself when a later stage fails: that Session never reaches
+// a caller who could Close it.
+func TestPrepareRunsTheStreamWatch(t *testing.T) {
+	t.Run("a healthy setup watches until Close", func(t *testing.T) {
+		page := newFakePage(map[string][]fakeStep{
+			identityCaptureJS: {jsStringified(t, identityPayload("VD", "2.99"))},
+		})
+		s, err := prepareOn(page)
+		if err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		page.requests <- cdp.RequestEvent{Kind: cdp.RequestSent, RequestID: "1", URL: streamURL("vid"), PostData: sabrRequest(testToken)}
+		if got := s.streams.awaitToken(context.Background(), 2*time.Second, streamURL("vid")); got == nil {
+			t.Fatal("a request on the watch's channel never reached the session")
+		}
+		if got := page.watchStopCount(); got != 0 {
+			t.Fatalf("the watch was stopped %d time(s) by a setup that succeeded", got)
+		}
+		s.Close()
+		s.Close()
+		if got := page.watchStopCount(); got != 1 {
+			t.Errorf("the watch was stopped %d time(s) by Close, want once", got)
+		}
+	})
+	t.Run("a failed setup stops it", func(t *testing.T) {
+		page := newFakePage(map[string][]fakeStep{
+			identityCaptureJS: {jsStringified(t, identityPayload("", ""))},
+		})
+		if _, err := prepareOn(page); err == nil {
+			t.Fatal("prepare succeeded on a page with no identity")
+		}
+		if got := page.watchStopCount(); got != 1 {
+			t.Errorf("the watch was stopped %d time(s), want once", got)
+		}
+	})
+	t.Run("a browser that cannot be watched is a local fault", func(t *testing.T) {
+		page := newFakePage(nil)
+		page.watchErr = errors.New("Network.enable: refused")
+		_, err := prepareOn(page)
+		if !errors.Is(err, ErrLocalFault) {
+			t.Fatalf("err = %v, want it marked ErrLocalFault", err)
+		}
+		if len(page.navigated) != 0 {
+			t.Errorf("navigated to %v without a watch", page.navigated)
 		}
 	})
 }
@@ -1284,6 +1628,7 @@ func TestValidatePlayerContextIgnoresMetadata(t *testing.T) {
 		PlayerURL:                    "https://p/base.js",
 		VideoPlaybackUstreamerConfig: "cfg",
 		VisitorData:                  "VD",
+		POToken:                      "tok",
 		AudioFormats:                 []AudioFormat{{Itag: 251, MimeType: "audio/webm"}},
 	}}
 	if err := validatePlayerContext(complete); err != nil {

@@ -198,17 +198,26 @@ func sidecarCode(err error) string {
 	return ""
 }
 
-// ProvidePOToken maps a WaxTap scope to a WaxSeal content_binding and mints the
-// token. ScopeGVS binds visitor_data and ScopePlayer binds video_id. ScopeNone
-// returns an empty Response without calling the daemon; ScopeSubtitles and any
-// unknown scope return an error wrapping ErrUnsupportedScope.
+// ProvidePOToken maps a WaxTap scope to a WaxSeal content_binding and fetches
+// the token. Both scopes bind the video ID: for ScopeGVS the daemon then
+// answers with the token its browser's own player streams that video with,
+// which is the one a context for the video was proved with and the only kind
+// YouTube honors past the preview. A GVS request that names no video binds
+// visitor_data, as every one did before. A request that carries the Failure
+// its last token met asks the daemon for a new token rather than its cached
+// one, which would be the token that failed. ScopeNone returns an empty
+// Response without calling the daemon; ScopeSubtitles and any unknown scope
+// return an error wrapping ErrUnsupportedScope.
 func (p *Provider) ProvidePOToken(ctx context.Context, req potoken.Request) (potoken.Response, error) {
 	var binding, scope string
 	switch req.Scope {
 	case potoken.ScopeNone:
 		return potoken.Response{}, nil
 	case potoken.ScopeGVS:
-		binding, scope = req.VisitorData, "gvs"
+		binding, scope = req.VideoID, "gvs"
+		if binding == "" {
+			binding = req.VisitorData
+		}
 	case potoken.ScopePlayer:
 		binding, scope = req.VideoID, "player"
 	default: // ScopeSubtitles or unknown
@@ -217,7 +226,11 @@ func (p *Provider) ProvidePOToken(ctx context.Context, req potoken.Request) (pot
 	var tok client.Token
 	err := p.call(ctx, labelPOToken, func() error {
 		var err error
-		tok, err = p.c.POToken(ctx, binding, scope)
+		if req.Failure != nil {
+			tok, err = p.c.RefreshPOToken(ctx, binding, scope)
+		} else {
+			tok, err = p.c.POToken(ctx, binding, scope)
+		}
 		return p.sidecarErr(ctx, labelPOToken, pathPOToken, err)
 	})
 	if err != nil {

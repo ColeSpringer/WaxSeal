@@ -56,7 +56,6 @@ type Tenants struct {
 	log             *slog.Logger
 	streamingMaxAge time.Duration // forwarded to each tenant Minter; 0 disables
 	reportDebounce  time.Duration // forwarded to each tenant Minter; <=0 uses the default
-	mintSeparation  time.Duration // forwarded to each tenant Minter; positive overrides the env-derived default
 
 	// newSession creates an attested tenant session. Tests replace it to avoid
 	// launching a browser.
@@ -88,11 +87,9 @@ type Tenants struct {
 const defaultTenant = "default"
 
 // NewTenants builds a registry over pool. keys maps API keys to tenant labels;
-// an empty map selects keyless single-tenant mode. streamingMaxAge,
-// reportDebounce, and mintSeparation configure each tenant's Minter as in
-// NewMinter: a positive mintSeparation overrides the env-derived
-// mint-to-establishment spacing, and a non-positive one keeps it.
-func NewTenants(pool *browser.Pool, video string, keys map[string]string, opts browser.Options, streamingMaxAge, reportDebounce, mintSeparation time.Duration) *Tenants {
+// an empty map selects keyless single-tenant mode. streamingMaxAge and
+// reportDebounce configure each tenant's Minter as in NewMinter.
+func NewTenants(pool *browser.Pool, video string, keys map[string]string, opts browser.Options, streamingMaxAge, reportDebounce time.Duration) *Tenants {
 	log := opts.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -104,7 +101,6 @@ func NewTenants(pool *browser.Pool, video string, keys map[string]string, opts b
 		log:             log,
 		streamingMaxAge: streamingMaxAge,
 		reportDebounce:  reportDebounce,
-		mintSeparation:  mintSeparation,
 		keys:            keys,
 		minters:         make(map[string]*Minter),
 		created:         time.Now(),
@@ -178,7 +174,7 @@ func (t *Tenants) Minter(apiKey string) (*Minter, string, error) {
 // so none keeps NewMinter's default launcher, which would start a second
 // Chromium outside the pool.
 func (t *Tenants) newMinter() *Minter {
-	m := NewMinter(t.video, t.opts, t.streamingMaxAge, t.reportDebounce, t.mintSeparation)
+	m := NewMinter(t.video, t.opts, t.streamingMaxAge, t.reportDebounce)
 	m.launch = func(ctx context.Context) (minterSession, error) {
 		return t.newSession(ctx, t.video)
 	}

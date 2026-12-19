@@ -18,7 +18,7 @@ import (
 // identity isolation is observable.
 func newTestTenants(keys map[string]string) (*Tenants, *int64) {
 	var calls int64
-	tn := NewTenants(nil, "v", keys, browser.Options{}, 0, 0, 0)
+	tn := NewTenants(nil, "v", keys, browser.Options{}, 0, 0)
 	tn.newSession = func(context.Context, string) (minterSession, error) {
 		n := atomic.AddInt64(&calls, 1)
 		return &fakeSession{
@@ -258,7 +258,7 @@ func TestMinterAfterCloseLaunchesThroughTheRegistry(t *testing.T) {
 	// exec instead of starting a real Chromium and leaking it out of a package
 	// that otherwise never launches one.
 	opts := browser.Options{ChromeBin: filepath.Join(t.TempDir(), "no-such-chrome")}
-	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, opts, 0, 0, 0)
+	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, opts, 0, 0)
 	var calls int
 	tn.newSession = func(context.Context, string) (minterSession, error) {
 		calls++
@@ -281,7 +281,7 @@ func TestMinterAfterCloseLaunchesThroughTheRegistry(t *testing.T) {
 // A registry built without a pool has no browser to lose: the check answers
 // and the counters read zero, so handler tests need no pool to run a probe.
 func TestTenantsBrowserHealthWithoutPool(t *testing.T) {
-	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0)
+	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0)
 	rec, err := tn.BrowserHealth(context.Background())
 	if err != nil || rec != browser.RecoveryNone {
 		t.Errorf("BrowserHealth with no pool = (%v, %v), want (RecoveryNone, nil)", rec, err)
@@ -301,7 +301,7 @@ func TestTenantsBrowserHealthWithoutPool(t *testing.T) {
 // outcome without Chromium; the registry forwards the check and the counters
 // to it, so a handler test can assert that a response moved a counter.
 func TestTenantsBrowserProberSeam(t *testing.T) {
-	tn := NewTenants(nil, "v", nil, browser.Options{}, 0, 0, 0)
+	tn := NewTenants(nil, "v", nil, browser.Options{}, 0, 0)
 	want := errors.New("waxseal: relaunch chromium: exec: no such file")
 	tn.SetBrowserProberForTest(&fakeProber{rec: browser.RecoveryTornDown, err: want, probes: 3, relaunches: 2})
 	if rec, err := tn.BrowserHealth(context.Background()); !errors.Is(err, want) || rec != browser.RecoveryTornDown {
@@ -319,7 +319,7 @@ func TestTenantsBrowserProberSeam(t *testing.T) {
 // count browsers lost and launches failed, not per-tenant events, so the
 // redacted view reports them as they are, outside the summed aggregate.
 func TestTenantsMetricsCarryBrowserCounters(t *testing.T) {
-	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0, 0)
+	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, browser.Options{}, 0, 0)
 	tn.SetBrowserProberForTest(&fakeProber{probes: 3, relaunches: 2, idle: 4})
 	full, redacted := tn.MetricsSnapshot(), tn.AggregateMetricsSnapshot()
 	want := map[string]int64{"browser_probe_failures": 3, "browser_relaunch_failures": 2, "browser_idle_closes": 4}

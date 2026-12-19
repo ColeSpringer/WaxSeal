@@ -39,13 +39,50 @@ func TestProvideScopeMapping(t *testing.T) {
 	defer done()
 	ctx := context.Background()
 
-	r, err := p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopeGVS, VisitorData: "VD"})
-	if err != nil || r.Token != "TOK-gvs" || gotBinding != "VD" || gotScope != "gvs" {
+	// A stream token is asked for by its video, which is what WaxTap streams
+	// and what the daemon's browser mints a token for. WaxTap sends the visitor
+	// data on every request, so it must not win when a video is named.
+	r, err := p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopeGVS, VideoID: "VID", VisitorData: "VD"})
+	if err != nil || r.Token != "TOK-gvs" || gotBinding != "VID" || gotScope != "gvs" {
 		t.Fatalf("gvs: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
+	}
+	// A request that names no video keeps the binding every one had before.
+	r, err = p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopeGVS, VisitorData: "VD"})
+	if err != nil || r.Token != "TOK-gvs" || gotBinding != "VD" || gotScope != "gvs" {
+		t.Fatalf("gvs without a video: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
 	}
 	r, err = p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopePlayer, VideoID: "VID"})
 	if err != nil || r.Token != "TOK-player" || gotBinding != "VID" || gotScope != "player" {
 		t.Errorf("player: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
+	}
+}
+
+// WaxTap passes the failure its last token met when it asks for another. The
+// daemon's cache would answer that with the token that failed, so the request
+// tells it to skip the cache; a first request leaves the cache in play.
+func TestProvidePOTokenAfterAFailureBypassesTheCache(t *testing.T) {
+	var bypass []bool
+	p, done := newProvider(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			BypassCache bool `json:"bypass_cache"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		bypass = append(bypass, req.BypassCache)
+		_ = json.NewEncoder(w).Encode(map[string]any{"poToken": "TOK"})
+	})
+	defer done()
+	ctx := context.Background()
+
+	req := potoken.Request{Scope: potoken.ScopeGVS, VideoID: "VID", VisitorData: "VD"}
+	if _, err := p.ProvidePOToken(ctx, req); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	req.Failure = &potoken.HTTPFailure{StatusCode: http.StatusUnauthorized, Status: "SABR stream protection: attestation required"}
+	if _, err := p.ProvidePOToken(ctx, req); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if !slices.Equal(bypass, []bool{false, true}) {
+		t.Errorf("bypass_cache over the two requests = %v, want [false true]", bypass)
 	}
 }
 

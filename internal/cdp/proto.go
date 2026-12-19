@@ -166,3 +166,38 @@ type exceptionDetails struct {
 	ColumnNumber int           `json:"columnNumber"`
 	Exception    *remoteObject `json:"exception,omitempty"`
 }
+
+type networkEnableParams struct {
+	MaxTotalBufferSize    int `json:"maxTotalBufferSize"`
+	MaxResourceBufferSize int `json:"maxResourceBufferSize"`
+	MaxPostDataSize       int `json:"maxPostDataSize"`
+}
+
+// networkRequestWillBeSent is the part of Network.requestWillBeSent a request
+// watch reads. Chromium fills postDataEntries for a body within the
+// maxPostDataSize given to Network.enable.
+type networkRequestWillBeSent struct {
+	RequestID string `json:"requestId"`
+	Request   struct {
+		URL             string `json:"url"`
+		PostDataEntries []struct {
+			Bytes string `json:"bytes"` // base64
+		} `json:"postDataEntries"`
+	} `json:"request"`
+}
+
+// networkLoadingEnded is the shared part of Network.loadingFinished and
+// Network.loadingFailed; only the first carries encodedDataLength.
+type networkLoadingEnded struct {
+	RequestID         string  `json:"requestId"`
+	EncodedDataLength float64 `json:"encodedDataLength"`
+}
+
+type networkRequestID struct {
+	RequestID string `json:"requestId"`
+}
+
+type networkResponseBody struct {
+	Body          string `json:"body"`
+	Base64Encoded bool   `json:"base64Encoded"`
+}

@@ -772,43 +772,24 @@ func TestMaybeWarnURLBinding(t *testing.T) {
 	}
 }
 
-// WAXSEAL_MINT_SEPARATION has no flag, but it is decided before startup like
-// the three duration flags: a value that does not parse stops the daemon rather
-// than warning past it after Chromium is already up.
-func TestResolveMintSeparation(t *testing.T) {
+// A deployment that still sets the retired WAXSEAL_MINT_SEPARATION is told it
+// no longer does anything, and one that does not is told nothing.
+func TestWarnRetiredEnv(t *testing.T) {
 	for _, tc := range []struct {
 		name, env string
-		want      time.Duration
-		wantErr   bool
-		wantLog   string
+		warns     bool
 	}{
-		{name: "unset", want: minter.DefaultMintSeparation, wantLog: "mint-separation set"},
-		{name: "explicit", env: "20s", want: 20 * time.Second, wantLog: "mint-separation set"},
-		{name: "unparseable", env: "banana", wantErr: true},
-		{name: "negative", env: "-1s", wantErr: true},
-		{name: "large", env: "5m", want: 5 * time.Minute, wantLog: "large"},
+		{name: "unset"},
+		{name: "blank", env: "  "},
+		{name: "set", env: "20s", warns: true},
+		{name: "set to what used to be refused", env: "banana", warns: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("WAXSEAL_MINT_SEPARATION", tc.env)
 			var buf bytes.Buffer
-			got, err := resolveMintSeparation(slog.New(slog.NewTextHandler(&buf, nil)))
-			if tc.wantErr {
-				if _, ok := errors.AsType[*usageError](err); !ok {
-					t.Fatalf("err = %v (%T), want a *usageError", err, err)
-				}
-				if !strings.Contains(err.Error(), "WAXSEAL_MINT_SEPARATION") {
-					t.Errorf("err = %q, want it to name the variable", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("err = %v, want nil", err)
-			}
-			if got != tc.want {
-				t.Errorf("mint separation = %v, want %v", got, tc.want)
-			}
-			if !strings.Contains(buf.String(), tc.wantLog) {
-				t.Errorf("log = %q, want it to contain %q", buf.String(), tc.wantLog)
+			warnRetiredEnv(slog.New(slog.NewTextHandler(&buf, nil)))
+			if got := strings.Contains(buf.String(), "WAXSEAL_MINT_SEPARATION is set but no longer used"); got != tc.warns {
+				t.Errorf("warned = %v, want %v (log %q)", got, tc.warns, buf.String())
 			}
 		})
 	}

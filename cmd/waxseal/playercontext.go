@@ -25,8 +25,9 @@ func newPlayerContextCmd() *cobra.Command {
 		Short: "Launch a browser, attest, and print a video's streaming context",
 		Long: "Launch a real Chromium browser, attest, load the given video, and print its\n" +
 			"streaming context as JSON. Pass the video ID as the positional argument or\n" +
-			"with --video. The response includes the SABR URL, player URL, visitor data,\n" +
-			"and audio formats. For a warm daemon, POST to /player-context instead.",
+			"with --video. The response includes the SABR URL, the PO token to stream it\n" +
+			"with, the player URL, visitor data, and audio formats. For a warm daemon,\n" +
+			"POST to /player-context instead.",
 		Example: "  waxseal player-context aqz-KE-bpKQ\n" +
 			"  waxseal player-context --video aqz-KE-bpKQ --headful",
 		Args: cobra.MaximumNArgs(1),

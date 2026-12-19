@@ -3,6 +3,7 @@
 package cdp
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -308,6 +309,86 @@ func TestLiveAcceptLanguageOverride(t *testing.T) {
 		if got.Str() != tc.want {
 			t.Errorf("%s = %q, want %q", tc.js, got.Str(), tc.want)
 		}
+	}
+}
+
+// A request watch has to read what a real page sends and gets back: a binary
+// request body, a small response, and a response too large to keep. The page
+// streams its fetches the way a media player does.
+func TestLiveWatchRequests(t *testing.T) {
+	b := spawnForTest(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	big := bytes.Repeat([]byte{0xab}, 512<<10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/media/small":
+			_, _ = w.Write([]byte{0x3a, 0x02, 0x08, 0x03})
+		case "/media/big":
+			_, _ = w.Write(big)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<!doctype html><title>waxseal watch</title><p>ok\n")
+		}
+	}))
+	defer srv.Close()
+
+	page, err := b.Context(ctx).Page(TargetCreateTarget{URL: "about:blank"})
+	if err != nil {
+		t.Fatalf("page: %v", err)
+	}
+	p := page.Context(ctx)
+	events, stop, err := p.WatchRequests("/media/", 4096)
+	if err != nil {
+		t.Fatalf("WatchRequests: %v", err)
+	}
+	defer stop()
+	if err := p.Navigate(srv.URL); err != nil {
+		t.Fatalf("navigate: %v", err)
+	}
+	if err := p.WaitLoad(); err != nil {
+		t.Fatalf("wait load: %v", err)
+	}
+	if _, err := p.Eval(`async () => {
+		const drain = async (r) => { const rd = r.body.getReader(); for (;;) { const { done } = await rd.read(); if (done) return; } };
+		await drain(await fetch('/media/small', { method: 'POST', body: new Uint8Array([0x9a, 0x01, 0x00, 0xff]) }));
+		await drain(await fetch('/media/big', { method: 'POST', body: new Uint8Array([1]) }));
+		return true;
+	}`); err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+
+	next := func() RequestEvent {
+		t.Helper()
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("watch closed early")
+			}
+			return ev
+		case <-ctx.Done():
+			t.Fatal("no event from the watch")
+		}
+		return RequestEvent{}
+	}
+	sent := next()
+	if sent.Kind != RequestSent || sent.URL != srv.URL+"/media/small" {
+		t.Fatalf("first event = %+v, want the small request sent", sent)
+	}
+	if !bytes.Equal(sent.PostData, []byte{0x9a, 0x01, 0x00, 0xff}) {
+		t.Errorf("PostData = %x, want the page's bytes 9a0100ff", sent.PostData)
+	}
+	done := next()
+	if done.Kind != RequestDone || done.RequestID != sent.RequestID || !bytes.Equal(done.Body, []byte{0x3a, 0x02, 0x08, 0x03}) {
+		t.Fatalf("second event = %+v, want the small response's bytes", done)
+	}
+	sentBig := next()
+	if sentBig.Kind != RequestSent || sentBig.URL != srv.URL+"/media/big" {
+		t.Fatalf("third event = %+v, want the big request sent", sentBig)
+	}
+	if doneBig := next(); doneBig.Kind != RequestDone || doneBig.RequestID != sentBig.RequestID || doneBig.Body != nil || doneBig.Failed {
+		t.Fatalf("fourth event = %+v, want the big response done with no body kept", doneBig)
 	}
 }
 

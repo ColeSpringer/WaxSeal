@@ -21,11 +21,10 @@ var videoIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 func ValidVideoID(s string) bool { return videoIDPattern.MatchString(s) }
 
 // URLBindingWarning explains why a URL-shaped binding is a mistake: the token
-// mints, but YouTube's SABR layer rejects it. The text names both scopes
-// because scope is optional on /get_pot and absent from the CLI, so a
-// player-only line would mislead a gvs caller.
+// mints, but YouTube's SABR layer rejects it. The text names both kinds of
+// identifier because the binding is opaque and either may have been meant.
 const URLBindingWarning = "looks like a URL; a token binds a bare identifier " +
-	"(a video ID for player scope, or visitor_data for gvs), not a URL, so YouTube rejects it"
+	"(a video ID, or visitor_data), not a URL, so YouTube rejects it"
 
 // URLBindingWarningFor returns the warning for a content_binding value that
 // looks like a pasted URL (see LooksLikeWatchURL). field is the caller's name

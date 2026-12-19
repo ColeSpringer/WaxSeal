@@ -16,20 +16,34 @@ under [Health checks](operations.md#health-checks) and `/metrics` under
 
 ### `POST /get_pot`
 
-`content_binding` is the value the token binds to, up to 4096 bytes: a **video
-ID** for a player token or **visitor data** for a GVS token. The optional
-`scope` (`player`, `gvs`, `pot`, or omitted) only namespaces cache entries;
-`content_binding` selects the token type. The response sets `X-Pot-Cache: hit`
-for a cached token and `miss` for a fresh mint.
+`content_binding` is the value the token binds to, up to 4096 bytes. `scope`
+is `player`, `gvs`, `pot`, or omitted, which means `pot`.
 
-A cache miss mints no sooner than 12 seconds after the last establishment (a
-proof or a context) on that browser session, so it may wait up to that long;
-`/player-context` below explains why. After an accepted `/report`, the next
-token request mints on the replacement session.
+A `gvs` token bound to a **video ID** is that video's stream token: the one
+the daemon's browser streams the video with, and the `po_token` a
+`/player-context` for it carries. If the daemon holds none, its browser plays
+the video to mint one, so the request can take a few seconds and can be
+refused the way `/player-context` is, `video-unavailable` (422) included. The
+token is stated valid for 30 minutes.
+
+Every other token comes from the daemon's own attestation, where the scope
+only namespaces the cache: bind a video ID for a `player` token, or visitor
+data for a session-bound one. As of December 2026 YouTube honors these on a
+stream only for its first minute, so stream with the video-bound `gvs` token.
+One case keeps a consumer of the older contract working: a `gvs` request bound
+to the visitor data of a served context gets the newest context's token.
+
+`bypass_cache: true` asks for a new token instead of the cached one, which it
+then replaces. Send it when YouTube rejected the token you were given: for a
+video's stream token the browser plays the video again.
+
+The response sets `X-Pot-Cache: hit` for a cached token and `miss` for a fresh
+one. After an accepted `/report`, the next token request is served by the
+replacement session.
 
 ```jsonc
 // request
-{"content_binding": "<video_id | visitor_data>", "scope": "player"}  // scope optional
+{"content_binding": "<video_id | visitor_data>", "scope": "player"}  // scope optional, as is "bypass_cache": true
 // response
 {
   "poToken": "MnRV...",
@@ -45,6 +59,12 @@ token request mints on the replacement session.
 returns the browser's streaming context. Its `playability_status` is YouTube's
 string status (such as `"OK"`), not the SABR status-1 code in the signed URL.
 
+`po_token` is the stream token: send it with every stream request made on
+`server_abr_streaming_url`. It is the token the browser's own player sent for
+this video, the one the confirmation below was passed with, and it is bound to
+the video. `/get_pot` returns the same token for the video ID under scope
+`gvs`.
+
 Select each `audio_formats` entry by its full `(itag, lmt, xtags)` tuple: a
 clean and a DRC track can share `itag` 251, and a mismatched tuple makes the
 SABR server return a player-response reload instead of media. `xtags` is the
@@ -59,6 +79,7 @@ byte for byte.
   "player_url": "https://www.youtube.com/s/player/<hash>/<variant>/en_US/base.js",  // the path segment varies (player_ias, player_es6, ...); pass it through as given
   "server_abr_streaming_url": "https://...&n=<scrambled>",   // descramble n with player_url before use
   "video_playback_ustreamer_config": "<base64>",
+  "po_token": "<websafe base64>",         // send it with the stream requests; see below
   "visitor_data": "<base64>",
   "client_version": "2.YYYYMMDD.NN.NN",
   "user_agent": "Mozilla/5.0 ...",        // the identity the context was minted under; the same value /session exports
@@ -108,30 +129,30 @@ byte for byte.
 }
 ```
 
-Before serving a context, the daemon proves full-length streaming once per
-browser session, on the landing video or a fallback if that one is unavailable
-or too short, because a session's first playback is graded as a preview about
-half the time. The startup self-test normally runs this proof.
+YouTube attests each browser session itself, and the player of a session it
+does not trust is served only the first minute of a video. So before serving
+anything, the daemon proves full-length streaming once per browser session, on
+the landing video or a fallback if that one is unavailable or too short. The
+startup self-test normally runs this proof.
 
-A request whose session cannot prove is refused as `player-context-failed`
-(502), and so is every request for the next 30 seconds, without another attempt.
-If the proof fails again after that, the session is relaunched once and the
+A session YouTube refuses is replaced with a fresh identity at once, and the
+request is served from the replacement. Three replacements in a row are made
+at once. Past them the next launch waits, 15 seconds doubling to 5 minutes, and
+a request inside that wait is refused as `player-context-failed` (502) with
+`Retry-After`.
+
+A session that cannot prove for any other reason is refused the same way, and
+so is every request for the next 30 seconds, without another attempt. If the
+proof fails again after that, the session is relaunched once and the
 replacement proved; the request is refused only if that fails too. The refusal
 says nothing about the video: retry once the cool-down passes.
 
-A served context also stays 12 seconds clear of the session's last token mint
-or proof, and a mint 12 seconds clear of its last establishment, because a
-context taken within a few seconds of either is graded as a preview too.
-Earlier contexts do not extend the window, so normally only the first context
-after startup or a relaunch waits. `WAXSEAL_MINT_SEPARATION` overrides the 12
-seconds with any positive Go duration, such as `20s`.
-
 Each context is then confirmed before it is served. A video longer than the
-roughly 70 second preview cap is seeked past the cap and must buffer beyond the
-seek target (to its end, if only a few seconds over); the re-read context is
-served and logged as `player-context confirmed`. A video at or under the cap is
-served unconfirmed and logged as `cap-safe`: the browser cannot see a cap the
-consumer meets, and the 12 second separation keeps these contexts full length.
+roughly 70 second preview is seeked past it and must buffer beyond the seek
+target (to its end, if only a few seconds over); the re-read context is served
+and logged as `player-context confirmed`. A video at or under the preview is
+served unconfirmed and logged as `cap-safe`, since the whole of it streams
+either way.
 
 A context not confirmed within its budget is retried once in place, then
 refused as `player-context-failed` (502) with no relaunch and no `Retry-After`,
@@ -170,11 +191,11 @@ is refused without touching the browser and counted in
 
 Exports the guest identity for a consumer that adopts the session and fetches
 its tokens from `/get_pot`. It takes no body and needs no Google login. It
-first proves full-length streaming under the `/player-context` policy
-(cool-down, one relaunch per failure streak, bot-check relaunch), which costs
-nothing when the startup self-test already proved the session. It skips the
-mint-separation window. A session that cannot prove is refused as
-`no-session` (503).
+first proves full-length streaming under the `/player-context` policy (a
+refused session replaced, cool-down, one relaunch per failure streak,
+bot-check relaunch), which costs nothing when the startup self-test already
+proved the session. A session that cannot prove is refused as `no-session`
+(503).
 
 ```jsonc
 // response
@@ -334,6 +355,10 @@ These counters are worth knowing exactly:
 - `bot_checks` counts each bot check met at a proof or a context. A refusal
   during the bot-check cool-down counts under `unproven_rejections`, as a proof
   cool-down's does.
+- `attestation_refusals` counts the sessions YouTube refused past the preview
+  and the daemon replaced. A count that keeps rising means every identity is
+  refused, which a [timezone](deployment.md#set-the-timezone) far from the
+  daemon's IP causes; `launch_retry_after_secs` then shows the wait.
 - `unrecognized_login_refusals` counts `LOGIN_REQUIRED` refusals without video
   details that name neither the bot check nor a private video, while the
   language list is pinned (so never under `--headful`). A rising count suggests
@@ -366,9 +391,8 @@ These counters are worth knowing exactly:
   the launches in a row that ran to a failure and opened a cool-down, 0 once a
   session attests; a launch cut short by a browser death, a relaunch backoff,
   or shutdown moves only `launch_failures`. `launch_retry_after_secs` is what
-  is left of the cool-down, `null` when none is open.
-- `separation_waits` counts the mint-separation waits performed; requests
-  queued behind a wait share it and are not counted.
+  is left of the cool-down, `null` when none is open; a run of refused sessions
+  opens the same wait and moves neither failure count.
 - `cache_entries` reports **servable** entries (current generation, not yet
   expired). An accepted report takes it to 0. A crash does not, since a token
   outlives its browser: the cache keeps serving until a request that needs the
@@ -398,8 +422,9 @@ A refusal the daemon expects to lift on its own also sends `Retry-After` and
 `retry_after_seconds` with the remaining wait: `player-context-failed` and
 `no-session` during a cool-down after a failed proof or a bot check, and
 `mint-failed`, `player-context-failed`, or `no-session` after a failed session
-launch or while the shared browser's relaunch is backing off. A 502 without
-them is worth one quick retry; a 422 is not.
+launch, after a run of sessions YouTube refused, or while the shared browser's
+relaunch is backing off. A 502 without them is worth one quick retry; a 422 is
+not.
 
 A session launch fails when YouTube is unreachable, answers the landing page
 without an identity, or refuses attestation, or when the browser itself cannot
@@ -435,8 +460,8 @@ path, so `/get_pot/` gets the JSON **404**.
 `/report` rejects an unknown field, such as the typo `raeson` or the case
 variant `Reason`, with **400 `invalid-request`** naming the key, so a typo
 cannot silently drop an optional field. `/get_pot` ignores unknown fields,
-since a generic yt-dlp client sends extras (`proxy`, `bypass_cache`,
-`source_address`), and so does `/player-context`. Duplicate keys are accepted
+since a generic yt-dlp client sends extras (`proxy`, `source_address`), and so
+does `/player-context`. Duplicate keys are accepted
 everywhere; the last value wins.
 
 A body that is not a JSON object (`null`, a number, an array, a string) is

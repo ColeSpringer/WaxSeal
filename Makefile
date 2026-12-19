@@ -244,6 +244,7 @@ docker-smoke: docker-build
 # this Makefile publishes, so a rename here cannot leave it pulling the old
 # name. It reads the resolved model, not the text, so a comment or quoted value
 # cannot fool it. TestREADMEEmbedsComposeFile checks the README's copy.
+compose-check: export WAXSEAL_TZ = Etc/UTC
 compose-check:
 	docker compose -f compose.yaml config --quiet
 	@images=$$(docker compose -f compose.yaml config --images) || exit 1; \

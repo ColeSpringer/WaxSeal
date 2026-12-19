@@ -369,10 +369,11 @@ func TestPlayerContextTagDrift(t *testing.T) {
 }
 
 // sessionFilledContextKeys are the PlayerContext keys Session.PlayerContext
-// fills from the captured identity rather than the page, so the extraction
+// fills itself rather than reading from the page's script, so the extraction
 // snippet is not expected to emit them.
 var sessionFilledContextKeys = map[string]string{
 	"user_agent": "the identity holds the post-override navigator.userAgent already",
+	"po_token":   "the stream watch reads it off the player's own requests, which no script can see",
 }
 
 // TestPlayerContextExtractJSEmitsEveryKey pins that the extraction snippet
@@ -870,8 +871,9 @@ func TestReduceStreamingURL(t *testing.T) {
 }
 
 // TestConfirmError pins the recovery class for each confirm result: success is
-// nil, a confirm that could not start is relaunchable session trouble, and a
-// confirm that ran but did not clear the cap is ErrStatus2Unconfirmed.
+// nil, a confirm that could not start is relaunchable session trouble, one
+// YouTube refused is ErrAttestationRefused, and a confirm that ran but did not
+// clear the cap is ErrStatus2Unconfirmed.
 func TestConfirmError(t *testing.T) {
 	if err := confirmError(FullLengthProbe{FullLength: true, Outcome: OutcomeFullLength}); err != nil {
 		t.Errorf("full-length confirm error = %v, want nil", err)
@@ -889,6 +891,12 @@ func TestConfirmError(t *testing.T) {
 	capped := confirmError(FullLengthProbe{Outcome: OutcomeTargetNotBuffered, Reason: "budget expired"})
 	if !errors.Is(capped, ErrStatus2Unconfirmed) {
 		t.Errorf("status-2 confirm error = %v, want ErrStatus2Unconfirmed", capped)
+	}
+	// A refusal is the session's verdict: retrying in place, which is all a
+	// status-2 failure earns, would meet it again.
+	refused := confirmError(FullLengthProbe{Outcome: OutcomeAttestationRefused, Reason: "attestation required"})
+	if !errors.Is(refused, ErrAttestationRefused) || errors.Is(refused, ErrStatus2Unconfirmed) {
+		t.Errorf("refused confirm error = %v, want ErrAttestationRefused alone", refused)
 	}
 }
 
@@ -948,6 +956,7 @@ func TestEstablishFromCandidates(t *testing.T) {
 	tooShort := FullLengthProbe{Outcome: OutcomeVideoTooShort, Reason: "too short"}
 	capped := FullLengthProbe{Outcome: OutcomeTargetNotBuffered, Reason: "status-2 cap"}
 	noEstablish := FullLengthProbe{Outcome: OutcomeNotEstablished, Reason: "no context"}
+	refused := FullLengthProbe{Outcome: OutcomeAttestationRefused, Reason: "attestation required"}
 
 	type res struct {
 		probe FullLengthProbe
@@ -1035,6 +1044,18 @@ func TestEstablishFromCandidates(t *testing.T) {
 			wantCalls:  []string{"walled"},
 		},
 		{
+			// A refusal is about the session too, and it must reach the minter
+			// as itself: it is what earns a fresh identity.
+			name:        "a refused attestation stops the candidate walk",
+			candidates:  []string{"refused", "good"},
+			results:     map[string]res{"refused": {refused, nil}, "good": {full, nil}},
+			wantErr:     true,
+			wantErrText: []string{"attestation required"},
+			errIs:       ErrAttestationRefused,
+			errIsNot:    ErrUnplayable,
+			wantCalls:   []string{"refused"},
+		},
+		{
 			name:       "duplicate and empty candidates are skipped",
 			candidates: []string{"good", "", "good"},
 			results:    map[string]res{"good": {full, nil}},
@@ -1110,6 +1131,7 @@ func TestValidatePlayerContext(t *testing.T) {
 		PlayerURL:                    "https://r/base.js",
 		VideoPlaybackUstreamerConfig: "cfg",
 		VisitorData:                  "vd",
+		POToken:                      "tok",
 		AudioFormats:                 []AudioFormat{{Itag: 140}},
 	}
 	if err := validatePlayerContext(playerContextRaw{PlayerContext: full}); err != nil {
@@ -1121,6 +1143,7 @@ func TestValidatePlayerContext(t *testing.T) {
 		"no player url":     func(p *PlayerContext) { p.PlayerURL = "" },
 		"no ustreamer cfg":  func(p *PlayerContext) { p.VideoPlaybackUstreamerConfig = "" },
 		"no visitor data":   func(p *PlayerContext) { p.VisitorData = "" },
+		"no po token":       func(p *PlayerContext) { p.POToken = "" },
 		"no audio formats":  func(p *PlayerContext) { p.AudioFormats = nil },
 		"empty audio slice": func(p *PlayerContext) { p.AudioFormats = []AudioFormat{} },
 	} {

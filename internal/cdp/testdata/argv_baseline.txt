@@ -25,5 +25,7 @@
 --no-sandbox
 --no-startup-window
 --remote-debugging-port=0
+--screen-info={1920x1080}
 --use-mock-keychain
 --user-data-dir=/waxseal-profile
+--window-size=1366,900

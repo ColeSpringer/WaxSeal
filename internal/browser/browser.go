@@ -4,6 +4,7 @@ package browser
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -139,6 +140,13 @@ func isBotCheck(reason string) bool {
 // the minter retries in place and never negative-caches the video.
 var ErrStatus2Unconfirmed = errors.New("waxseal: status-1 streaming not confirmed before deadline")
 
+// ErrAttestationRefused reports that YouTube refused the browser's own player
+// past the preview: it answered a request carrying the page's attested token
+// with "attestation required". YouTube marks a session at its attestation, so
+// the verdict holds for the session's lifetime and only a fresh identity lifts
+// it.
+var ErrAttestationRefused = errors.New("waxseal: YouTube refused this browser session's attestation")
+
 // ErrIncompleteContext means YouTube returned a player context missing a field
 // consumers need (see validatePlayerContext). The minter treats it as a
 // session-local extraction miss: it retries in place and on the next request,
@@ -244,6 +252,7 @@ type pageDriver interface {
 	SetUserAgentOverride(req *cdp.NetworkSetUserAgentOverride) error
 	WaitCrash(ctx context.Context) string
 	CollectGarbage() error
+	WatchRequests(urlContains string, bodyLimit int) (<-chan cdp.RequestEvent, func(), error)
 }
 
 // cdpPage adapts *cdp.Page to pageDriver. Only Context needs a wrapper: the
@@ -266,6 +275,7 @@ type timing struct {
 	stallWindow        time.Duration // maximum time without playback or buffer progress
 	hardTimeout        time.Duration // bounds a whole proveFullLength call
 	gcDelay            time.Duration // idle time before the page's heap is collected
+	tokenWait          time.Duration // wait for the stream watch to deliver a context's token
 }
 
 // withDefaults fills any non-positive field from the production values. A zero
@@ -288,6 +298,7 @@ func (t timing) withDefaults() timing {
 		{&t.stallWindow, d.stallWindow},
 		{&t.hardTimeout, d.hardTimeout},
 		{&t.gcDelay, d.gcDelay},
+		{&t.tokenWait, d.tokenWait},
 	} {
 		if *f.dst <= 0 {
 			*f.dst = f.def
@@ -314,6 +325,7 @@ func defaultTiming() timing {
 		stallWindow:        fullLengthStallWindow,
 		hardTimeout:        fullLengthHardTimeout,
 		gcDelay:            heapCollectDelay,
+		tokenWait:          streamTokenWait,
 	}
 }
 
@@ -334,6 +346,11 @@ type Session struct {
 	// landingVideo is the watch video the session starts on and the first proof
 	// candidate (see EnsureEstablished).
 	landingVideo string
+
+	// streams follows the player's own stream requests (see streamWatch), and
+	// stopStreams ends the watch. A Session built without prepare has neither.
+	streams     *streamWatch
+	stopStreams func()
 
 	// englishPinned records that normalizeUA pinned acceptLanguage, so the
 	// player's reasons are English and confirmTerminal may flag by phrase.
@@ -574,6 +591,21 @@ func (s *Session) prepare(ctx context.Context, videoID string, opts Options, uaC
 	if err = s.page.SetBypassCSP(true); err != nil {
 		return markLocal(ctx, fmt.Errorf("waxseal: bypass csp: %w", err))
 	}
+
+	// Watch from before the first navigation, so no stream request is missed.
+	// A setup that fails past here ends the watch itself: its Session is never
+	// handed to a caller that could Close it.
+	events, stop, werr := s.page.WatchRequests(streamURLMarker, streamBodyLimit)
+	if werr != nil {
+		return markLocal(ctx, fmt.Errorf("waxseal: watch stream requests: %w", werr))
+	}
+	s.streams, s.stopStreams = newStreamWatch(), stop
+	go s.streams.run(events)
+	defer func() {
+		if err != nil {
+			stop()
+		}
+	}()
 
 	// One NavTimeout budget covers the client-hint capture, the landing
 	// navigation, the identity, and the signature timestamp. The capture runs on
@@ -1972,8 +2004,13 @@ type PlayerContext struct {
 	PlayerURL                    string `json:"player_url"` // base.js URL used to descramble the SABR URL's n parameter
 	ServerAbrStreamingURL        string `json:"server_abr_streaming_url"`
 	VideoPlaybackUstreamerConfig string `json:"video_playback_ustreamer_config"`
-	VisitorData                  string `json:"visitor_data"`
-	ClientVersion                string `json:"client_version"`
+	// POToken is the PO token the browser's own player sent on this video's
+	// stream requests, websafe base64. It is bound to the video, and it is the
+	// token YouTube was seen to accept here: a consumer sends it with the
+	// stream requests it makes on ServerAbrStreamingURL.
+	POToken       string `json:"po_token"`
+	VisitorData   string `json:"visitor_data"`
+	ClientVersion string `json:"client_version"`
 	// UserAgent is the browser identity the context was minted under, the
 	// session's navigator.userAgent as /session exports it, so a consumer can
 	// stream under the same identity the URL was issued to.
@@ -2193,6 +2230,11 @@ type playerContextRaw struct {
 	// so this stays true for the rest of the request, including the re-read after
 	// a seek.
 	ResponseChanged bool `json:"response_changed"`
+
+	// establishedURL is the stream URL the load began on, when the context was
+	// re-read after a confirm and may carry a newer one. The stream watch may
+	// hold the playback's token under either.
+	establishedURL string
 }
 
 // confirmTerminal returns a terminal error only when the evidence belongs to
@@ -2258,11 +2300,15 @@ func isUnavailableCode(code int) bool {
 // The returned SABR URL still contains a throttling nonce for the consumer to
 // descramble with PlayerURL.
 //
+// The context carries the PO token the player sent on the video's stream
+// requests, which is the token the confirmation below was passed with.
+//
 // A terminal playabilityStatus returns ErrUnplayable, and a bot check
-// ErrBotCheck. If confirmation cannot clear the status-2 preview cap before the
-// deadline, PlayerContext returns ErrStatus2Unconfirmed instead of a possibly
-// capped URL. Playback and visibility changes are reverted before the shared
-// page is reused.
+// ErrBotCheck. If YouTube refuses the player past the preview, PlayerContext
+// returns ErrAttestationRefused; if confirmation cannot clear the preview cap
+// before the deadline, ErrStatus2Unconfirmed instead of a possibly capped URL.
+// Playback and visibility changes are reverted before the shared page is
+// reused.
 func (s *Session) PlayerContext(ctx context.Context, videoID string) (PlayerContext, error) {
 	defer s.pageWork(true)()
 	// A cold status-2 stream can buffer within the preview window. Seek past the
@@ -2293,6 +2339,11 @@ func (s *Session) PlayerContext(ctx context.Context, videoID string) (PlayerCont
 	raw.UserAgent = s.id.UserAgent
 	if raw.ClientVersion == "" {
 		raw.ClientVersion = s.id.ClientVersion
+	}
+	// The token the player streamed this video with. The page has answered on
+	// at least one request by now, so the wait only covers the watch reading it.
+	if token := s.streams.awaitToken(ctx, tm.tokenWait, raw.ServerAbrStreamingURL, raw.establishedURL); token != nil {
+		raw.POToken = base64.URLEncoding.EncodeToString(token)
 	}
 	// Filter unselectable formats before validation. If no audio formats remain,
 	// validatePlayerContext returns ErrIncompleteContext.
@@ -2336,8 +2387,8 @@ func usableAudioFormats(in []AudioFormat) []AudioFormat {
 }
 
 // validatePlayerContext checks for the fields downstream consumers need: SABR
-// URL, player_url for n-descrambling, ustreamer config, visitor_data (the
-// consumer's GVS token binds to it), and at least one audio format. It is a
+// URL, player_url for n-descrambling, ustreamer config, visitor_data, the
+// player's own PO token, and at least one audio format. It is a
 // pure structural gate, so it is table-testable; PlayerContext filters formats
 // before it.
 func validatePlayerContext(raw playerContextRaw) error {
@@ -2350,6 +2401,8 @@ func validatePlayerContext(raw playerContextRaw) error {
 		return fmt.Errorf("%w: no video_playback_ustreamer_config (required by the consumer)", ErrIncompleteContext)
 	case raw.VisitorData == "":
 		return fmt.Errorf("%w: no visitor_data (consumer's GVS token would bind to a different identity)", ErrIncompleteContext)
+	case raw.POToken == "":
+		return fmt.Errorf("%w: no po_token (the page's player sent no attested token on this video's stream requests)", ErrIncompleteContext)
 	case len(raw.AudioFormats) == 0:
 		return fmt.Errorf("%w: no audio formats", ErrIncompleteContext)
 	}
@@ -2534,6 +2587,9 @@ const (
 	// because seekTo was unavailable. That points to a wedged page rather than a
 	// status-2 timing condition.
 	OutcomeConfirmUnavailable = "confirm-unavailable"
+	// OutcomeAttestationRefused means YouTube answered the player's attested
+	// token with "attestation required" (see ErrAttestationRefused).
+	OutcomeAttestationRefused = "attestation-refused"
 )
 
 // playerSeekJS seeks past the preview cap and allows the player to request media at
@@ -2633,6 +2689,9 @@ func establishFromCandidates(ctx context.Context, prove func(string) (FullLength
 		case err != nil:
 			// Errors other than ErrUnplayable are not candidate-specific.
 			return err
+		case probe.Outcome == OutcomeAttestationRefused:
+			// The session's verdict, which no other video changes.
+			return fmt.Errorf("%w: %s", ErrAttestationRefused, probe.Reason)
 		default:
 			// A non-retryable outcome reflects session health. Trying another video
 			// could hide it.
@@ -2775,10 +2834,11 @@ type bufferedSample struct {
 }
 
 // confirmPastCap seeks to target and drives muted playback until confirmed accepts
-// a buffered sample, the player reaches a terminal error or stall, or deadline
-// expires. It is shared by the session proof and the per-request gate and does not
-// update LastProof on its own. establishedURL is used only to record whether the
-// player switched SABR URLs during the probe.
+// a buffered sample, YouTube refuses the player's attested token, the player
+// reaches a terminal error or stall, or deadline expires. It is shared by the
+// session proof and the per-request gate and does not update LastProof on its
+// own. establishedURL names the playback to the stream watch, and records
+// whether the player switched SABR URLs during the probe.
 //
 // A failed seek returns OutcomeConfirmUnavailable because the confirm never ran.
 // Only request cancellation is returned as an error; other negative outcomes are
@@ -2868,11 +2928,19 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 		if b.ABRURL != "" && b.ABRURL != establishedURL {
 			probe.ContextURLChanged = true
 		}
+		stream := s.streams.state(b.ABRURL, establishedURL)
 
 		if confirmed(b) {
 			probe.Outcome = OutcomeFullLength
 			probe.FullLength = true
 			probe.Reason = fmt.Sprintf("advanced to %.1fs and buffered to %.1fs past the %ds cap", b.Current, b.BufferedEnd, previewCapSecs)
+			return probe, nil
+		}
+		// YouTube's own answer outranks waiting on the buffer: a refused session
+		// never fills it, and the stall window would only say so seconds later.
+		if stream.refused {
+			probe.Outcome = OutcomeAttestationRefused
+			probe.Reason = fmt.Sprintf("YouTube answered the browser's own player \"attestation required\" at %.1fs (buffered end %.1f), past the %ds preview", b.Current, b.BufferedEnd, previewCapSecs)
 			return probe, nil
 		}
 		// A terminal player error will not recover within the probe budget.
@@ -2890,6 +2958,9 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 		} else if time.Since(lastProgressAt) > tm.stallWindow {
 			probe.Outcome = OutcomeTargetNotBuffered
 			probe.Reason = fmt.Sprintf("playback and buffering stalled at %.1fs (state %d, buffered end %.1f) before the confirm accepted a sample past the %ds target", b.Current, b.State, b.BufferedEnd, target)
+			if stream.coldStart {
+				probe.Reason += "; the page had not attested, so its player was still sending a cold-start token"
+			}
 			return probe, nil
 		}
 	}
@@ -3016,9 +3087,8 @@ func (s *Session) establishStatus1(ctx context.Context, page pageDriver, videoID
 
 	switch classifyBand(length) {
 	case bandCapSafe:
-		// No confirm: the browser's buffer cannot see a consumer-side cap (when
-		// a consumer truncated, the browser had fetched past the cap on the same
-		// URL). The minter's separation gate (waitBeforeEstablish) prevents that.
+		// No confirm: the whole video sits inside the preview, which YouTube
+		// serves whatever it made of the token, so a seek has nothing to read.
 		s.log.Info("waxseal: player-context cap-safe band",
 			"video_id_len", len(videoID),
 			"band", bandCapSafe.String(),
@@ -3061,6 +3131,7 @@ func (s *Session) confirmAndReRead(ctx context.Context, page pageDriver, videoID
 	if err != nil {
 		return playerContextRaw{}, err
 	}
+	raw.establishedURL = establishedURL
 
 	// Diagnostic only: this line tells a stale cached URL apart from a status-2
 	// grade read too early, the two competing explanations for a truncated
@@ -3087,7 +3158,8 @@ func (s *Session) confirmAndReRead(ctx context.Context, page pageDriver, videoID
 
 // confirmError maps a completed confirm probe to the minter recovery class. A
 // confirm that could not start is a generic error, so the minter takes its
-// normal relaunch path. One that ran and failed to clear the cap is
+// normal relaunch path. One YouTube refused is ErrAttestationRefused, which
+// only a fresh identity answers. One that ran and failed to clear the cap is
 // ErrStatus2Unconfirmed, which the minter retries in place without relaunching.
 func confirmError(cp FullLengthProbe) error {
 	switch {
@@ -3095,6 +3167,8 @@ func confirmError(cp FullLengthProbe) error {
 		return nil
 	case cp.Outcome == OutcomeConfirmUnavailable:
 		return fmt.Errorf("waxseal: player-context: confirm could not run: %s", cp.Reason)
+	case cp.Outcome == OutcomeAttestationRefused:
+		return fmt.Errorf("%w: %s", ErrAttestationRefused, cp.Reason)
 	default:
 		return fmt.Errorf("%w: %s", ErrStatus2Unconfirmed, cp.Reason)
 	}
@@ -3167,6 +3241,9 @@ func (s *Session) Close() {
 			s.gcTimer.Stop()
 		}
 		s.gcMu.Unlock()
+		if s.stopStreams != nil {
+			s.stopStreams()
+		}
 		if s.dispose != nil {
 			s.dispose()
 		}

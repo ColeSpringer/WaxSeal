@@ -60,8 +60,12 @@ type PlayerContext struct {
 	PlayerURL                    string `json:"player_url"`
 	ServerAbrStreamingURL        string `json:"server_abr_streaming_url"`
 	VideoPlaybackUstreamerConfig string `json:"video_playback_ustreamer_config"`
-	VisitorData                  string `json:"visitor_data"`
-	ClientVersion                string `json:"client_version"`
+	// POToken is the PO token to send with the stream requests made on
+	// ServerAbrStreamingURL: the one the browser's own player streamed this
+	// video with, websafe base64. It is bound to the video.
+	POToken       string `json:"po_token"`
+	VisitorData   string `json:"visitor_data"`
+	ClientVersion string `json:"client_version"`
 	// UserAgent is the browser identity the context was minted under, the same
 	// value /session reports. Stream under it.
 	UserAgent     string `json:"user_agent"`
@@ -134,17 +138,33 @@ func New(baseURL string, opts ...Option) *Client {
 	return c
 }
 
-// POToken mints a token bound to contentBinding. A video_id binding mints a
-// player token; visitor_data mints a GVS token. Scope only namespaces cache
-// entries. It may be "player", "gvs", "pot", or empty; "pot" and empty use the
-// daemon's generic cache key.
+// POToken fetches a token bound to contentBinding. Scope may be "player",
+// "gvs", "pot", or empty, which is "pot". A "gvs" token bound to a video ID is
+// the one the daemon's browser streams that video with, the same token a
+// PlayerContext for it carries; the daemon plays the video to mint one it does
+// not hold. Any other token comes from the daemon's own attestation, where the
+// scope only namespaces its cache.
 func (c *Client) POToken(ctx context.Context, contentBinding, scope string) (Token, error) {
+	return c.poToken(ctx, contentBinding, scope, false)
+}
+
+// RefreshPOToken is POToken for a token YouTube just rejected: the daemon
+// answers with a new one, never the one it has cached. For a "gvs" token bound
+// to a video ID that plays the video again.
+func (c *Client) RefreshPOToken(ctx context.Context, contentBinding, scope string) (Token, error) {
+	return c.poToken(ctx, contentBinding, scope, true)
+}
+
+func (c *Client) poToken(ctx context.Context, contentBinding, scope string, bypassCache bool) (Token, error) {
 	if contentBinding == "" {
 		return Token{}, errors.New("waxseal/client: content_binding is required")
 	}
-	payload := map[string]string{"content_binding": contentBinding}
+	payload := map[string]any{"content_binding": contentBinding}
 	if scope != "" {
 		payload["scope"] = scope
+	}
+	if bypassCache {
+		payload["bypass_cache"] = true
 	}
 	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/get_pot", bytes.NewReader(body))

@@ -1,17 +1,16 @@
 # Deploying WaxSeal
 
 The `compose.yaml` at the repository root is the whole deployment: one service,
-already hardened, publishing the daemon on loopback. Copy the file anywhere
-and run
+already hardened, publishing the daemon on loopback. Copy the file anywhere,
+give it your [timezone](#set-the-timezone), and run
 
 ```sh
+echo WAXSEAL_TZ=America/Chicago >> .env   # your own timezone
 docker compose up -d --wait
 ```
 
 `--wait` returns once the image's healthcheck passes, typically within ten
-seconds of Chromium starting. The first token or context request may still wait
-up to 12 seconds behind the mint-separation gate (see
-[`/player-context`](api.md#get-post-player-context)).
+seconds of Chromium starting.
 
 A daemon that YouTube refuses, or that cannot reach it, turns healthy too: it
 answers with a `Retry-After` and retries its warm-up in the background, backing
@@ -29,12 +28,35 @@ volume: browser profiles are temporary and rebuilt at every start.
 
 Everything below is optional. Unless a section says otherwise, paste its
 snippet into that file under the `waxseal:` service at the indentation shown;
-none needs a second compose file.
+none needs a second compose file. A service carries one `environment:` block,
+so a snippet's variables go into the one the file already has.
+
+## Set the timezone
+
+YouTube compares the browser's timezone with where the daemon's IP appears to
+be, and refuses a session whose timezone is far from it. A refused session can
+stream only the first minute of a video, so the daemon replaces it, and a
+daemon whose every session is refused answers `player-context-failed` with a
+`Retry-After`. A container's timezone is UTC unless set, and no default suits
+every machine, so the file sets `TZ` from `WAXSEAL_TZ` and compose stops
+without one. Put it in a `.env` file beside `compose.yaml`, which compose reads
+on its own for every command:
+
+```sh
+# .env
+WAXSEAL_TZ=Europe/Berlin
+```
+
+The value is a tz database name. Any zone within a couple of hours of the IP's
+own works. That is the host's zone unless a VPN or proxy moves the IP, and then
+it is the zone of the exit.
+`attestation_refusals` in `/metrics` counts the sessions YouTube refused, and
+the daemon's log names the timezone when they keep coming.
 
 ## Pin a release
 
 The file pulls `:latest`. `WAXSEAL_VERSION` picks a tag instead, on the command
-line or in a `.env` file beside `compose.yaml`, which compose reads on its own:
+line or in the `.env` file:
 
 ```sh
 WAXSEAL_VERSION=1.6.1 docker compose up -d --wait
@@ -65,12 +87,17 @@ gh attestation verify waxseal-linux-amd64 --repo ColeSpringer/WaxSeal   # a down
 A keyless daemon hands its guest identity to anyone who can reach `/session` or
 `/player-context`, so publish it on all interfaces or a LAN address only with
 API keys. Each key gets its own isolated browser context; a consumer sends it as
-`X-API-Key` or `Authorization: Bearer <key>`. This snippet replaces the file's
-`ports:` block (a service cannot carry two):
+`X-API-Key` or `Authorization: Bearer <key>`. Replace the file's `ports:` block
+with this one (a service cannot carry two):
 
 ```yaml
     ports:
       - "0.0.0.0:4416:4416"
+```
+
+and put the keys in its `environment:` block:
+
+```yaml
     environment:
       WAXSEAL_TENANT_KEYS: alice=KEYA,bob=KEYB
 ```
@@ -83,7 +110,7 @@ liveness, not `401`.
 
 A value under `environment` shows in `docker inspect`; a file does not. The
 `_FILE` variant names a path the daemon reads the keys from. To use it, swap the
-`environment:` block above for this one and give the service the secret:
+`WAXSEAL_TENANT_KEYS` line for this one and give the service the secret:
 
 ```yaml
     environment:
@@ -143,8 +170,8 @@ the kill point from the limit to twice the limit. The `docker run` equivalent is
 
 Chromium holds about 300 MB between requests, and `docker stats` counts its
 cached files on top. `WAXSEAL_IDLE_TIMEOUT` closes it once no request has needed
-the browser for that long, which leaves about 20 MB. Put it under
-`environment:`, in the block the file already has if you added one:
+the browser for that long, which leaves about 20 MB. Put it in the file's
+`environment:` block:
 
 ```yaml
     environment:
@@ -206,8 +233,6 @@ Settings go under `environment:` like the keys above; the README's
 its default. `WAXSEAL_SHUTDOWN_TIMEOUT` (default 60s) is how long a stopping
 daemon drains in-flight requests, and the file's `stop_grace_period` of 70s
 covers it: raise both together, or Docker kills the container mid-request.
-`WAXSEAL_MINT_SEPARATION` must be a positive Go duration, or the daemon refuses
-to start.
 
 A setting that is a flag only, such as `--metrics-public`, goes in `command:`,
 which replaces the image's `server --host 0.0.0.0`. Repeat those words: without
@@ -243,11 +268,13 @@ docker compose down                                  # stop; in-flight requests 
 
 ## Without compose
 
-The same container from `docker run`, setting for setting:
+The same container from `docker run`, setting for setting, with your own
+timezone in `TZ`:
 
 ```sh
 docker run -d --name waxseal --restart unless-stopped \
   -p 127.0.0.1:4416:4416 --shm-size 1g --stop-timeout 70 \
+  -e TZ=America/Chicago \
   --cap-drop ALL --security-opt no-new-privileges \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   ghcr.io/colespringer/waxseal:latest
