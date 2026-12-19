@@ -372,23 +372,40 @@ func TestLiveWatchRequests(t *testing.T) {
 		}
 		return RequestEvent{}
 	}
-	sent := next()
-	if sent.Kind != RequestSent || sent.URL != srv.URL+"/media/small" {
-		t.Fatalf("first event = %+v, want the small request sent", sent)
+	// The script starts the big fetch once it has read the small body, which can
+	// be before Chromium reports that load finished, so the two requests' events
+	// may interleave. Each is still reported sent, then done.
+	smallURL, bigURL := srv.URL+"/media/small", srv.URL+"/media/big"
+	sent := map[string]RequestEvent{}
+	done := map[string]RequestEvent{}
+	urls := map[string]string{} // RequestID to URL
+	for range 4 {
+		switch ev := next(); ev.Kind {
+		case RequestSent:
+			if ev.URL != smallURL && ev.URL != bigURL {
+				t.Fatalf("event = %+v, want only the /media/ requests", ev)
+			}
+			urls[ev.RequestID] = ev.URL
+			sent[ev.URL] = ev
+		case RequestDone:
+			u, ok := urls[ev.RequestID]
+			if !ok {
+				t.Fatalf("event = %+v, done for a request not reported sent", ev)
+			}
+			done[u] = ev
+		}
 	}
-	if !bytes.Equal(sent.PostData, []byte{0x9a, 0x01, 0x00, 0xff}) {
-		t.Errorf("PostData = %x, want the page's bytes 9a0100ff", sent.PostData)
+	if ev, ok := sent[smallURL]; !ok || !bytes.Equal(ev.PostData, []byte{0x9a, 0x01, 0x00, 0xff}) {
+		t.Errorf("small request sent = %+v, want the page's bytes 9a0100ff", ev)
 	}
-	done := next()
-	if done.Kind != RequestDone || done.RequestID != sent.RequestID || !bytes.Equal(done.Body, []byte{0x3a, 0x02, 0x08, 0x03}) {
-		t.Fatalf("second event = %+v, want the small response's bytes", done)
+	if ev, ok := done[smallURL]; !ok || ev.Failed || !bytes.Equal(ev.Body, []byte{0x3a, 0x02, 0x08, 0x03}) {
+		t.Errorf("small response done = %+v, want its bytes", ev)
 	}
-	sentBig := next()
-	if sentBig.Kind != RequestSent || sentBig.URL != srv.URL+"/media/big" {
-		t.Fatalf("third event = %+v, want the big request sent", sentBig)
+	if _, ok := sent[bigURL]; !ok {
+		t.Error("big request not reported sent")
 	}
-	if doneBig := next(); doneBig.Kind != RequestDone || doneBig.RequestID != sentBig.RequestID || doneBig.Body != nil || doneBig.Failed {
-		t.Fatalf("fourth event = %+v, want the big response done with no body kept", doneBig)
+	if ev, ok := done[bigURL]; !ok || ev.Failed || ev.Body != nil {
+		t.Errorf("big response done = %+v, want it done with no body kept", ev)
 	}
 }
 
