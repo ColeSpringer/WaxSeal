@@ -2745,8 +2745,8 @@ func decodeToken(t *testing.T, w *httptest.ResponseRecorder) string {
 }
 
 // A context carries the token the browser's player streamed it with, and a
-// stream-token request finds that same token: by the video, or by the
-// context's visitor data from a consumer of the older contract.
+// stream-token request for the video finds that same token. A request by the
+// context's visitor data names no video and is not answered with it.
 func TestPlayerContextTokenAnswersTheStreamTokenRequest(t *testing.T) {
 	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "CgtWRC12aXNpdG9yKIA%3D", poToken: "page-"}
 	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
@@ -2765,14 +2765,15 @@ func TestPlayerContextTokenAnswersTheStreamTokenRequest(t *testing.T) {
 		t.Fatalf("po_token = %q, want the player's token", pc.POToken)
 	}
 
-	for _, binding := range []string{"aqz-KE-bpKQ", sess.vd} {
-		w := getPot(s, binding, "gvs")
-		if got := decodeToken(t, w); got != pc.POToken {
-			t.Errorf("gvs token for %q = %q, want the context's %q", binding, got, pc.POToken)
-		}
-		if got := w.Header().Get("X-POT-Cache"); got != "hit" {
-			t.Errorf("gvs token for %q: X-POT-Cache = %q, want hit", binding, got)
-		}
+	w = getPot(s, "aqz-KE-bpKQ", "gvs")
+	if got := decodeToken(t, w); got != pc.POToken {
+		t.Errorf("gvs token for the video = %q, want the context's %q", got, pc.POToken)
+	}
+	if got := w.Header().Get("X-POT-Cache"); got != "hit" {
+		t.Errorf("gvs token for the video: X-POT-Cache = %q, want hit", got)
+	}
+	if got := decodeToken(t, getPot(s, sess.vd, "gvs")); got == pc.POToken {
+		t.Errorf("gvs token by visitor data = %q, the context's; want the daemon's own", got)
 	}
 	if got := sess.pcCalls.Load(); got != 1 {
 		t.Errorf("the page played %d contexts, want 1", got)

@@ -205,10 +205,10 @@ func (s *Server) Warm(ctx context.Context, apiKey string) error {
 	return s.tenants.WarmOne(ctx, apiKey)
 }
 
-// SelfTest attests the selected tenant if needed, mints its GVS token only if
-// attestation did not cache one, then attempts a full-length streaming proof.
-// Attestation and persistent mint failures are returned; a failed proof is
-// logged, not returned, and a later /player-context or /session retries it.
+// SelfTest attests the selected tenant if needed, mints its session-bound token
+// only if attestation did not cache one, then attempts a full-length streaming
+// proof. Attestation and persistent mint failures are returned; a failed proof
+// is logged, not returned, and a later /player-context or /session retries it.
 // Pass an empty key in keyless mode.
 func (s *Server) SelfTest(ctx context.Context, apiKey string) error {
 	return s.tenants.SelfTestOne(ctx, apiKey)
@@ -741,7 +741,7 @@ func sameSiteWire(s http.SameSite) string {
 }
 
 // handleSession exports the tenant's anonymous visitor_data and cookies. A
-// consumer can adopt them so its GVS token and requests use the same identity.
+// consumer can adopt them so its requests present the same identity.
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	m, label, ok := s.tenant(w, r)
 	if !ok {

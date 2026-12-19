@@ -30,8 +30,6 @@ Every other token comes from the daemon's own attestation, where the scope
 only namespaces the cache: bind a video ID for a `player` token, or visitor
 data for a session-bound one. As of December 2026 YouTube honors these on a
 stream only for its first minute, so stream with the video-bound `gvs` token.
-One case keeps a consumer of the older contract working: a `gvs` request bound
-to the visitor data of a served context gets the newest context's token.
 
 `bypass_cache: true` asks for a new token instead of the cached one, which it
 then replaces. Send it when YouTube rejected the token you were given: for a

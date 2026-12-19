@@ -364,7 +364,7 @@ type Session struct {
 	lastProbeAt          time.Time       // when lastProbe completed; zero means never probed
 
 	// One attestation installs a warm minter that mints many identifiers: a player
-	// token bound to a video_id, or a GVS token bound to a visitor_data.
+	// token bound to a video_id, or a session-bound token bound to a visitor_data.
 	attestKind     string // "", "integrity", or "fallback"
 	fallbackToken  string // set on the fallback path (no per-identifier minter)
 	lifetimeSecs   int
@@ -1870,13 +1870,13 @@ func (s *Session) Ping(ctx context.Context) error {
 	return err
 }
 
-// MintResult is one mint outcome: the token, whether it came from the integrity
-// or fallback path, and its binding.
+// MintResult is one mint outcome: the token, where it came from, and its
+// binding.
 type MintResult struct {
-	Kind       string    `json:"kind"` // "integrity" | "fallback"
+	Kind       string    `json:"kind"` // "integrity" | "fallback", or "page" for the page's own player
 	Token      string    `json:"-"`    // never logged/serialized raw
 	TokenLen   int       `json:"token_len"`
-	Identifier string    `json:"identifier"` // video_id (player) or visitor_data (gvs)
+	Identifier string    `json:"identifier"` // the content binding: a video_id or a visitor_data
 	Lifetime   int       `json:"lifetime_secs"`
 	ExpiresAt  time.Time `json:"-"` // absolute expiry (attest time + lifetime); zero if unknown
 }
@@ -2328,8 +2328,8 @@ func (s *Session) PlayerContext(ctx context.Context, videoID string) (PlayerCont
 		return PlayerContext{}, err
 	}
 	// The extraction can yield an empty visitor_data, but captureIdentity requires
-	// one for the current guest session. Backfill from that captured identity so the
-	// consumer's GVS token binds to the same session.
+	// one for the current guest session. Backfill from that captured identity,
+	// which the consumer streams under.
 	if raw.VisitorData == "" {
 		raw.VisitorData = s.id.VisitorData
 	}
@@ -2400,7 +2400,7 @@ func validatePlayerContext(raw playerContextRaw) error {
 	case raw.VideoPlaybackUstreamerConfig == "":
 		return fmt.Errorf("%w: no video_playback_ustreamer_config (required by the consumer)", ErrIncompleteContext)
 	case raw.VisitorData == "":
-		return fmt.Errorf("%w: no visitor_data (consumer's GVS token would bind to a different identity)", ErrIncompleteContext)
+		return fmt.Errorf("%w: no visitor_data (the consumer streams under it)", ErrIncompleteContext)
 	case raw.POToken == "":
 		return fmt.Errorf("%w: no po_token (the page's player sent no attested token on this video's stream requests)", ErrIncompleteContext)
 	case len(raw.AudioFormats) == 0:

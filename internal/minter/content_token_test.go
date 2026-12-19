@@ -58,9 +58,10 @@ func TestVideoBound(t *testing.T) {
 	}
 }
 
-// A served context leaves its token where a consumer's stream-token request
-// finds it: under the video, and under the context's visitor data for a
-// consumer that asks by that and names no video.
+// A served context leaves its token under its video, where a consumer's
+// stream-token request finds it. A request by visitor data names no video, so
+// it never gets a context's token: that would be whichever download's context
+// came last.
 func TestPlayerContextCachesItsToken(t *testing.T) {
 	m, contexts, mints := newContentMinter()
 	ctx := context.Background()
@@ -82,27 +83,23 @@ func TestPlayerContextCachesItsToken(t *testing.T) {
 		t.Errorf("token expires in %v, want within %v", left, contentTokenLifetime)
 	}
 
-	res, cached, err = m.Mint(ctx, "gvs", contextVD)
-	if err != nil || !cached || res.Token != "page-"+videoA {
-		t.Fatalf("gvs token by visitor data = %q (cached=%v, err=%v), want the context's token", res.Token, cached, err)
-	}
-
-	// The newest context answers a request by visitor data; each video keeps its own.
+	// Each video keeps its own.
 	if _, _, err := m.PlayerContext(ctx, videoB); err != nil {
 		t.Fatalf("PlayerContext: %v", err)
-	}
-	if res, _, _ := m.Mint(ctx, "gvs", contextVD); res.Token != "page-"+videoB {
-		t.Errorf("gvs token by visitor data = %q, want the newest context's", res.Token)
 	}
 	if res, _, _ := m.Mint(ctx, "gvs", videoA); res.Token != "page-"+videoA {
 		t.Errorf("gvs token for the first video = %q, want its own", res.Token)
 	}
-
 	if got := contexts.Load(); got != 2 {
 		t.Errorf("the page played %d contexts, want 2: no token request played one", got)
 	}
 	if got := mints.Load(); got != mintsAfterLaunch {
 		t.Errorf("the daemon minted %d tokens of its own for these requests, want none", got-mintsAfterLaunch)
+	}
+
+	res, _, err = m.Mint(ctx, "gvs", contextVD)
+	if err != nil || res.Token != "own-"+contextVD {
+		t.Errorf("gvs token by visitor data = %q (err=%v), want the daemon's own, not a context's", res.Token, err)
 	}
 }
 
@@ -199,20 +196,6 @@ func TestContentTokenLastsUntilTheNextSession(t *testing.T) {
 	}
 	if got := contexts.Load(); got != 2 {
 		t.Errorf("the page played %d contexts, want 2", got)
-	}
-}
-
-// A context with no token, which only a session other than the browser's can
-// return, caches nothing: the entry under the visitor data stays the pre-mint.
-func TestContextWithoutATokenCachesNothing(t *testing.T) {
-	m, _, _, _ := newTestMinterFull(okMint, nil) // the fake's default context has no token
-	ctx := context.Background()
-	if _, _, err := m.PlayerContext(ctx, videoA); err != nil {
-		t.Fatalf("PlayerContext: %v", err)
-	}
-	res, cached, err := m.Mint(ctx, "gvs", "vd")
-	if err != nil || !cached || res.Token != "t" {
-		t.Fatalf("gvs token by visitor data = %q (cached=%v, err=%v), want the pre-mint", res.Token, cached, err)
 	}
 }
 

@@ -87,9 +87,18 @@ func classifyStream(n, contentLength int64) string {
 // plain WEB and the consumer's warnings. A copy error is reported here, with n
 // (the byte offset reached), contentLength, and the warnings, and leaves ok
 // false so the caller can skip requireFullLength instead of reporting the same
-// truncation twice.
-func streamWEBContext(t *testing.T, ctx context.Context, p *provider.Provider, sess *potoken.Session, videoURL string) (n int64, info waxtap.StreamInfo, fellBack bool, warnings []string, ok bool) {
+// truncation twice. A stream token asked for on the context path, which
+// streams with the context's own, is reported here too; ok still reflects only
+// the copy.
+func streamWEBContext(t *testing.T, ctx context.Context, tokens potoken.Provider, contexts potoken.PlayerContextProvider, videoURL string) (n int64, info waxtap.StreamInfo, fellBack bool, warnings []string, ok bool) {
 	t.Helper()
+	var streamTokens atomic.Int64
+	counted := potoken.ProviderFunc(func(ctx context.Context, req potoken.Request) (potoken.Response, error) {
+		if req.Scope == potoken.ScopeGVS {
+			streamTokens.Add(1)
+		}
+		return tokens.ProvidePOToken(ctx, req)
+	})
 	var fb atomic.Bool
 	var mu sync.Mutex
 	capture := func(ev waxtap.Event) {
@@ -106,9 +115,8 @@ func streamWEBContext(t *testing.T, ctx context.Context, p *provider.Provider, s
 	jar, _ := cookiejar.New(nil)
 	tap, err := waxtap.New(waxtap.Options{
 		HTTPClient:            &http.Client{Jar: jar, Timeout: 120 * time.Second},
-		POTokenProvider:       p, // GVS token required by the WEB context
-		PlayerContextProvider: p,
-		Session:               sess,
+		POTokenProvider:       counted, // replaces a context's token YouTube rejects
+		PlayerContextProvider: contexts,
 		Client:                clientWeb, // the fallback chain; the PC path is preferred
 	})
 	if err != nil {
@@ -124,6 +132,10 @@ func streamWEBContext(t *testing.T, ctx context.Context, p *provider.Provider, s
 	mu.Lock()
 	defer mu.Unlock()
 	fellBack = fb.Load()
+	if got := streamTokens.Load(); got > 0 && info.Client == clientWebContext {
+		t.Errorf("stream %s: asked for %d stream tokens on the context path, want none: the context's own was not sent or YouTube rejected it; %s",
+			videoURL, got, describeWarnings(warnings))
+	}
 	if copyErr != nil {
 		t.Errorf("read stream %s: truncated at byte offset %d (contentLength=%d): %v; %s",
 			videoURL, n, info.ContentLength, copyErr, describeWarnings(warnings))
@@ -170,7 +182,7 @@ func TestPlayerContextOnlyFullLengthHTTP(t *testing.T) {
 
 	pcBefore := playerContexts(t, base)
 	t.Logf("stream start (wall clock): %s", time.Now().Format("2006-01-02T15:04:05.000Z07:00"))
-	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, nil, bbbURL)
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, bbbURL)
 	if fellBack {
 		t.Errorf("WEB player-context fell back without an adopted session")
 	}
@@ -186,8 +198,8 @@ func TestPlayerContextOnlyFullLengthHTTP(t *testing.T) {
 	t.Logf("player-context only: %d bytes (%s; contentLength=%d)", n, classifyStream(n, info.ContentLength), info.ContentLength)
 }
 
-// An adopted session and GVS token must stream full length without a
-// player-context provider.
+// An adopted session must stream full length with the provider's player and
+// stream tokens and no player-context provider.
 func TestSessionOnlyFullLengthHTTP(t *testing.T) {
 	base := startColdDaemon(t)
 	p := provider.New(client.New(base, client.WithAPIKey(os.Getenv("WAXSEAL_KEY"))))
@@ -210,7 +222,7 @@ func TestSessionOnlyFullLengthHTTP(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	tap, err := waxtap.New(waxtap.Options{
 		HTTPClient:      &http.Client{Jar: jar, Timeout: 120 * time.Second},
-		POTokenProvider: p,         // GVS token only; no player-context provider
+		POTokenProvider: p,         // player and stream tokens; no player-context provider
 		SessionProvider: p,         // the adoption arm WaxTap can invalidate when googlevideo caps it
 		Client:          clientWeb, // uniform client chain is required for session adoption
 	})
@@ -234,6 +246,35 @@ func TestSessionOnlyFullLengthHTTP(t *testing.T) {
 	t.Logf("session only: %d bytes (%s; contentLength=%d)", n, classifyStream(n, info.ContentLength), info.ContentLength)
 }
 
+// WaxTap's own HTTP sidecar providers, which a consumer can wire in place of
+// this module, must stream a long video in full on the context path, with the
+// context's own po_token.
+func TestWaxTapSidecarFullLengthHTTP(t *testing.T) {
+	base := startColdDaemon(t)
+	key := waxtap.WithSidecarAPIKey(os.Getenv("WAXSEAL_KEY"))
+	tokens, err := waxtap.NewSidecarPOTokenProvider(base, key)
+	if err != nil {
+		t.Fatalf("NewSidecarPOTokenProvider: %v", err)
+	}
+	contexts, err := waxtap.NewSidecarPlayerContextProvider(base, key)
+	if err != nil {
+		t.Fatalf("NewSidecarPlayerContextProvider: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, tokens, contexts, bbbURL)
+	if fellBack {
+		t.Errorf("WaxTap's sidecar fell back from the player-context path")
+	}
+	if info.Client != clientWebContext {
+		t.Errorf("info.Client = %q, want %q", info.Client, clientWebContext)
+	}
+	if ok {
+		requireFullLength(t, n, info, "WaxTap's sidecar", warnings)
+	}
+}
+
 // A proof completed on the landing video must apply to another long video.
 func TestPlayerContextCrossVideoFullLengthHTTP(t *testing.T) {
 	base := startColdDaemon(t)
@@ -242,7 +283,7 @@ func TestPlayerContextCrossVideoFullLengthHTTP(t *testing.T) {
 	defer cancel()
 
 	// The first request targets a different video from the session's landing page.
-	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, nil, tearsURL)
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, tearsURL)
 	if fellBack {
 		t.Errorf("WEB player-context fell back; establishment did not carry over to another video")
 	}
@@ -265,7 +306,7 @@ func TestPlayerContextShortThenLongHTTP(t *testing.T) {
 
 	// The short video ends before the preview cap.
 	t.Logf("short video stream start (wall clock): %s", time.Now().Format("2006-01-02T15:04:05.000Z07:00"))
-	nShort, infoShort, fellBackShort, warningsShort, okShort := streamWEBContext(t, ctx, p, nil, shortURL)
+	nShort, infoShort, fellBackShort, warningsShort, okShort := streamWEBContext(t, ctx, p, p, shortURL)
 	if fellBackShort {
 		t.Errorf("WEB player-context fell back for the short video")
 	}
@@ -282,7 +323,7 @@ func TestPlayerContextShortThenLongHTTP(t *testing.T) {
 	t.Logf("short video first: %d bytes (%s; contentLength=%d; warnings=%v)", nShort, classifyStream(nShort, infoShort.ContentLength), infoShort.ContentLength, warningsShort)
 
 	t.Logf("long video stream start (wall clock): %s", time.Now().Format("2006-01-02T15:04:05.000Z07:00"))
-	nLong, infoLong, fellBackLong, warningsLong, okLong := streamWEBContext(t, ctx, p, nil, bbbURL)
+	nLong, infoLong, fellBackLong, warningsLong, okLong := streamWEBContext(t, ctx, p, p, bbbURL)
 	if fellBackLong {
 		t.Errorf("WEB player-context fell back for the long video after a short first call")
 	}
@@ -310,7 +351,7 @@ func TestLazyTenantFirstCallFullLengthHTTP(t *testing.T) {
 	p := provider.New(client.New(base, client.WithAPIKey(lazyKey)))
 	ctx, cancel2 := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel2()
-	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, nil, bbbURL)
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, bbbURL)
 	if fellBack {
 		t.Errorf("lazy tenant's first call fell back from the player-context path")
 	}
@@ -355,7 +396,8 @@ func TestIdleWakeFullLengthHTTP(t *testing.T) {
 
 	ctx, cancel2 := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel2()
-	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, provider.New(client.New(base)), nil, bbbURL)
+	p := provider.New(client.New(base))
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, bbbURL)
 	if fellBack {
 		t.Errorf("the request that woke the daemon fell back from the player-context path")
 	}
@@ -385,7 +427,7 @@ func TestShortLandingVideoEstablishesHTTP(t *testing.T) {
 	ctx, cancel2 := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel2()
 	t.Logf("stream start (wall clock): %s", time.Now().Format("2006-01-02T15:04:05.000Z07:00"))
-	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, nil, tearsURL)
+	n, info, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, tearsURL)
 	if fellBack {
 		t.Errorf("WEB player-context fell back; the default proof video did not establish the session")
 	}

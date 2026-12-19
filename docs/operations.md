@@ -42,12 +42,13 @@ session: about 4 seconds for a token, and about 8 for a context or a stream
 token, which also wait for the streaming proof. The session is a new identity,
 and it drops the tokens cached under the old one.
 
-What that costs depends on the consumer. A context or a session export recycles
-a session older than `--streaming-max-age` (45 minutes by default) anyway, so
-with a timeout at or above that they pay only Chromium's launch on top, under a
-second. A consumer that only asks for tokens never recycles that way: for it
-every wake is the full 4 seconds, and the end of an identity and a token cache
-it would otherwise have kept for up to 11 hours.
+What that costs depends on the consumer. A context, a session export, or a
+stream token the cache does not hold recycles a session older than
+`--streaming-max-age` (45 minutes by default) anyway, so with a timeout at or
+above that they pay only Chromium's launch on top, under a second. A consumer
+that asks only for the daemon's own tokens never recycles that way: for it every
+wake is the full 4 seconds, and the end of an identity and a token cache it
+would otherwise have kept for up to 11 hours.
 
 `/ping` answers an idle daemon with the benign `no-session` and
 `browser_idle:true`, and never wakes it (see [Health checks](#health-checks)).

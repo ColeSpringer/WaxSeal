@@ -6,8 +6,8 @@ require (
 	// What a consumer outside this checkout resolves, since the replace below
 	// is ignored there: keep it at a pushed commit carrying every root member
 	// this module uses, and move it to the tag after each root release.
-	github.com/colespringer/waxseal v1.6.1
-	github.com/colespringer/waxtap/v3 v3.8.1
+	github.com/colespringer/waxseal v1.6.2-0.20261219084314-2b3b56a8adca
+	github.com/colespringer/waxtap/v3 v3.9.0
 	google.golang.org/protobuf v1.36.12 // the e2e suite decodes xtags with it
 )
 

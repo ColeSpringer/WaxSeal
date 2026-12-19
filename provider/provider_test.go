@@ -46,11 +46,6 @@ func TestProvideScopeMapping(t *testing.T) {
 	if err != nil || r.Token != "TOK-gvs" || gotBinding != "VID" || gotScope != "gvs" {
 		t.Fatalf("gvs: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
 	}
-	// A request that names no video keeps the binding every one had before.
-	r, err = p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopeGVS, VisitorData: "VD"})
-	if err != nil || r.Token != "TOK-gvs" || gotBinding != "VD" || gotScope != "gvs" {
-		t.Fatalf("gvs without a video: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
-	}
 	r, err = p.ProvidePOToken(ctx, potoken.Request{Scope: potoken.ScopePlayer, VideoID: "VID"})
 	if err != nil || r.Token != "TOK-player" || gotBinding != "VID" || gotScope != "player" {
 		t.Errorf("player: token=%q binding=%q scope=%q err=%v", r.Token, gotBinding, gotScope, err)
@@ -130,7 +125,7 @@ func TestProvideLogsDaemonWarning(t *testing.T) {
 	t.Run("no warning logs nothing", func(t *testing.T) {
 		p, buf, done := logged(map[string]any{"poToken": "TOK"})
 		defer done()
-		if _, err := p.ProvidePOToken(context.Background(), potoken.Request{Scope: potoken.ScopeGVS, VisitorData: "VD"}); err != nil {
+		if _, err := p.ProvidePOToken(context.Background(), potoken.Request{Scope: potoken.ScopeGVS, VideoID: "v"}); err != nil {
 			t.Fatalf("ProvidePOToken: %v", err)
 		}
 		if buf.Len() != 0 {
@@ -164,6 +159,7 @@ func TestProvidePlayerContextMapping(t *testing.T) {
 			"player_url":                      "https://www.youtube.com/s/player/abc/base.js",
 			"server_abr_streaming_url":        "https://r1.googlevideo.com/videoplayback?n=scram",
 			"video_playback_ustreamer_config": "USTREAMER",
+			"po_token":                        "UEFHRVRPSw",
 			"visitor_data":                    "VD",
 			"client_version":                  "2.0",
 			"title":                           "Big Buck Bunny",
@@ -207,6 +203,11 @@ func TestProvidePlayerContextMapping(t *testing.T) {
 	}
 	if pc.Title != "Big Buck Bunny" || pc.Author != "Blender" || pc.LengthSeconds != 634 {
 		t.Errorf("metadata: title=%q author=%q len=%d", pc.Title, pc.Author, pc.LengthSeconds)
+	}
+	// The token the browser streamed the video with travels with its URL.
+	// Dropped, WaxTap asks /get_pot for a stream token instead.
+	if pc.POToken != "UEFHRVRPSw" {
+		t.Errorf("po_token = %q, want the context's own", pc.POToken)
 	}
 	// The identity the URL was issued to has to travel with it, or WaxTap streams
 	// the context under a user agent the daemon never minted it for.

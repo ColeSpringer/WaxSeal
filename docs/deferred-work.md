@@ -10,11 +10,4 @@ Gate tags:
 - `[upstream]` needs sibling-repo work first; the ask is in
   upstream-requests.md.
 
-## Open entries
-
-- `[upstream]` **Drop the visitor-data answer for stream tokens.** A served
-  context's token is also cached under the context's visitor data, for a
-  consumer that asks `/get_pot` for its stream token by that binding
-  (upstream-requests.md, WaxTap). When WaxTap takes the token from the context,
-  delete that second cache write in `playerContextServed` and the sentence
-  about it in api.md.
+Nothing is deferred at present.

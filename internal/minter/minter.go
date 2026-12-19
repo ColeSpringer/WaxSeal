@@ -1111,10 +1111,10 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 		err = fmt.Errorf("waxseal: session launch ran out its %s budget: %w", launchBudget, err)
 	}
 
-	// Mint the visitor's GVS token before publishing the session, while no
-	// other call can reach the page, so the first request for it is a cache
-	// hit. A failure is not fatal: the session is published anyway and the
-	// next token request mints on demand.
+	// Mint the visitor's session-bound token before publishing the session,
+	// while no other call can reach the page, so the first request for it is a
+	// cache hit. A failure is not fatal: the session is published anyway and
+	// the next token request mints on demand.
 	var premint browser.MintResult
 	var premintBinding string
 	preminted := false
@@ -1412,9 +1412,10 @@ func (m *Minter) bookReportRecycle() {
 }
 
 // refreshStreamingSession replaces a stale or reported-degraded session before a
-// streaming handoff. The caller must hold mintMu. Token-only requests do not
-// recycle an otherwise usable session for age, though they do consume a pending
-// report the same way this does.
+// streaming handoff, a stream token the cache does not hold included. The
+// caller must hold mintMu. Mints of the daemon's own tokens do not recycle an
+// otherwise usable session for age, though they do consume a pending report
+// the same way this does.
 func (m *Minter) refreshStreamingSession(ctx context.Context) (minterSession, uint64, error) {
 	if !m.retireReported(reportRelaunchReason) {
 		m.mu.Lock()
@@ -1924,24 +1925,14 @@ func (m *Minter) playerContextRefused(ctx context.Context, videoID string, gen u
 	return m.playerContextOnProven(ctx, sess, gen, videoID)
 }
 
-// playerContextServed counts a served context and caches its token, so a
-// consumer that asks /get_pot for its stream token gets the one the context
-// was proved with. The token is cached under the video, and under the
-// context's visitor data too: a consumer of the older contract asks for its
-// stream token by that binding and names no video, so it is answered with the
-// newest context's.
+// playerContextServed counts a served context and caches its token under the
+// video, so a consumer that asks /get_pot for the video's stream token gets
+// the one the context was proved with, without a second play.
 func (m *Minter) playerContextServed(videoID string, pc browser.PlayerContext, gen uint64) (browser.PlayerContext, uint64, error) {
 	m.metrics.PlayerContexts.Add(1)
-	if pc.POToken == "" {
-		return pc, gen, nil
+	if pc.POToken != "" {
+		m.cachePut(cacheKey(scopeGVS, videoID), contentToken(pc.POToken, videoID), gen)
 	}
-	res := contentToken(pc.POToken, videoID)
-	m.mu.Lock()
-	m.cachePutLocked(cacheKey(scopeGVS, videoID), res, gen)
-	if pc.VisitorData != "" {
-		m.cachePutLocked(cacheKey(scopeGVS, pc.VisitorData), res, gen)
-	}
-	m.mu.Unlock()
 	return pc, gen, nil
 }
 
@@ -2425,12 +2416,12 @@ func (m *Minter) healthSnapshot(sess minterSession, gen uint64) HealthSnapshot {
 	return snap
 }
 
-// SelfTest mints a GVS token for the current identity if attestation did not
-// cache one, then attempts full-length establishment. It retries a failed mint
-// in place without the relaunch ladder and returns a persistent failure; a
-// failed proof is logged and retried by the first endpoint that needs it. A
-// session YouTube refuses is re-rolled, and a replacement that fails to launch
-// is returned as a first launch that failed is.
+// SelfTest mints a session-bound token for the current identity if attestation
+// did not cache one, then attempts full-length establishment. It retries a
+// failed mint in place without the relaunch ladder and returns a persistent
+// failure; a failed proof is logged and retried by the first endpoint that
+// needs it. A session YouTube refuses is re-rolled, and a replacement that
+// fails to launch is returned as a first launch that failed is.
 func (m *Minter) SelfTest(ctx context.Context) error {
 	defer m.holdPage()()
 	sess, gen, err := m.ensure(ctx)
