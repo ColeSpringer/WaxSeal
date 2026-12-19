@@ -61,7 +61,7 @@ machine, so the file takes the zone from `WAXSEAL_TZ` and compose stops without
 one. It has to be within a couple of hours of the IP's own
 ([details](docs/deployment.md#set-the-timezone)).
 
-`WAXSEAL_VERSION=1.6.1 docker compose up -d --wait` pins a release.
+`WAXSEAL_VERSION=1.7.0 docker compose up -d --wait` pins a release.
 [docs/deployment.md](docs/deployment.md) has the optional extras as paste-in
 snippets: API keys from a secret file, a memory limit, an idle timeout, a
 read-only root filesystem, `docker run` without compose, and verifying or
