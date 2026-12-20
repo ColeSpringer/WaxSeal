@@ -128,8 +128,11 @@ func runPing(cmd *cobra.Command, p *pingOpts) error {
 		Idle       bool   `json:"browser_idle"`       // the browser is closed under --idle-timeout
 		Keyed      *bool  `json:"keyed"`              // nil from a daemon older than the field
 		// LaunchFailures is nonzero when the tenant has no session because its
-		// last launches failed, and Error then says on what.
+		// last launches failed, and Error then says on what. Refusals counts the
+		// sessions YouTube refused since one last proved, so it stays nonzero
+		// beside a session launched since.
 		LaunchFailures int    `json:"consecutive_launch_failures"`
+		Refusals       int    `json:"consecutive_attestation_refusals"`
 		Error          string `json:"error"`
 	}
 	// An unreadable body is not health, whatever the status line says. Naming
@@ -157,27 +160,36 @@ func runPing(cmd *cobra.Command, p *pingOpts) error {
 		// probe and the daemon cannot disagree about what counts as unhealthy.
 		healthy = body.OK || server.BenignPingReason(body.Reason)
 	}
+	// An idle daemon also answers no-session, so the counts say this one is
+	// refused, by a failed launch or by YouTube.
+	var counts []string
+	if body.LaunchFailures > 0 {
+		counts = append(counts, fmt.Sprintf("consecutive_launch_failures=%d", body.LaunchFailures))
+	}
+	if body.Refusals > 0 {
+		counts = append(counts, fmt.Sprintf("consecutive_attestation_refusals=%d", body.Refusals))
+	}
 	if resp.StatusCode != http.StatusOK || !healthy {
 		// reason distinguishes the benign windows (no-session, busy) from a real
 		// probe failure; older servers omit it.
-		switch {
-		case body.LaunchFailures > 0:
-			// An idle daemon also answers no-session, so say this one is refused.
-			// The text is whatever answered, so it is quoted and clamped.
-			return fmt.Errorf("unhealthy: status=%d ok=%v reason=%s consecutive_launch_failures=%d error=%.512q",
-				resp.StatusCode, body.OK, body.Reason, body.LaunchFailures, body.Error)
-		case body.Idle:
-			// Not a fault: the next request wakes the daemon, and --strict passes.
-			return fmt.Errorf("unhealthy: status=%d ok=%v reason=%s (browser idle)", resp.StatusCode, body.OK, body.Reason)
-		case body.Reason != "":
-			return fmt.Errorf("unhealthy: status=%d ok=%v reason=%s", resp.StatusCode, body.OK, body.Reason)
+		line := fmt.Sprintf("unhealthy: status=%d ok=%v", resp.StatusCode, body.OK)
+		if body.Reason != "" {
+			line += " reason=" + body.Reason
 		}
-		return fmt.Errorf("unhealthy: status=%d ok=%v", resp.StatusCode, body.OK)
+		if body.Idle {
+			// Not a fault: the next request wakes the daemon, and --strict passes.
+			line += " (browser idle)"
+		}
+		if len(counts) > 0 {
+			// The text is whatever answered, so it is quoted and clamped.
+			line += fmt.Sprintf(" %s error=%.512q", strings.Join(counts, " "), body.Error)
+		}
+		return errors.New(line)
 	}
 	// Name a relaunch here; otherwise it shows only in the daemon's own log.
 	detail := ""
-	if body.LaunchFailures > 0 {
-		detail = fmt.Sprintf(", consecutive_launch_failures=%d", body.LaunchFailures)
+	if len(counts) > 0 {
+		detail = ", " + strings.Join(counts, ", ")
 	}
 	if body.Relaunched {
 		detail += ", browser relaunched"

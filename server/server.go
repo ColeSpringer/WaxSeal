@@ -531,21 +531,22 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	// report can still mark a proven session suspect. On failure the snapshot
 	// fields are zero except generation, the last-known one as in /metrics, and
 	// the launch failures behind a no-session, unless the probe was busy: that
-	// carries the live session's values.
+	// carries the live session's values. The refused run is in every answer.
 	body := map[string]any{
-		"ok":                          live,
-		"probe":                       PingProbeTenant,
-		"keyed":                       s.tenants.Keyed(),
-		"tenant":                      label,
-		"attest":                      snap.AttestKind,
-		"generation":                  snap.Generation,
-		"navigator_webdriver":         snap.Identity.Webdriver,
-		"browser_proof_established":   snap.BrowserProofEstablished,
-		"last_browser_proof_outcome":  snap.LastBrowserProofOutcome,
-		"streaming_suspect":           snap.StreamingSuspect,
-		"consecutive_launch_failures": snap.ConsecutiveLaunchFailures,
-		"browser_relaunched":          browserRelaunched(rec),
-		"browser_idle":                rec == browser.RecoverySuspended,
+		"ok":                               live,
+		"probe":                            PingProbeTenant,
+		"keyed":                            s.tenants.Keyed(),
+		"tenant":                           label,
+		"attest":                           snap.AttestKind,
+		"generation":                       snap.Generation,
+		"navigator_webdriver":              snap.Identity.Webdriver,
+		"browser_proof_established":        snap.BrowserProofEstablished,
+		"last_browser_proof_outcome":       snap.LastBrowserProofOutcome,
+		"streaming_suspect":                snap.StreamingSuspect,
+		"consecutive_launch_failures":      snap.ConsecutiveLaunchFailures,
+		"consecutive_attestation_refusals": snap.ConsecutiveAttestationRefusals,
+		"browser_relaunched":               browserRelaunched(rec),
+		"browser_idle":                     rec == browser.RecoverySuspended,
 	}
 	// Present only while a launch cool-down is open, like the envelope's field:
 	// any value there tells a reader to wait.
@@ -933,8 +934,9 @@ const (
 	// that a browser is running.
 	PingReasonOK = "ok"
 	// PingReasonNoSession means no session is attested: a report retires one and
-	// re-establishment is lazy, or the last launch failed, which the body's
-	// consecutive_launch_failures and error then say. Benign either way: the
+	// re-establishment is lazy, or the last launch failed or YouTube refused the
+	// last sessions, which the body's consecutive_launch_failures or
+	// consecutive_attestation_refusals and error then say. Benign either way: the
 	// probe did not observe the failure, and nothing but a launch clears it. An
 	// idle close reads the same, on either probe, with browser_idle once
 	// Chromium itself is closed.

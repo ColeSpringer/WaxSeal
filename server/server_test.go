@@ -1219,10 +1219,13 @@ func TestPingHealthFields(t *testing.T) {
 	if resp["keyed"] != true {
 		t.Errorf("keyed = %v, want true on a keyed daemon", resp["keyed"])
 	}
-	for _, k := range []string{"ok", "probe", "attest", "generation", "navigator_webdriver", "browser_proof_established", "last_browser_proof_outcome", "streaming_suspect", "reason", "browser_relaunched", "keyed"} {
+	for _, k := range []string{"ok", "probe", "attest", "generation", "navigator_webdriver", "browser_proof_established", "last_browser_proof_outcome", "streaming_suspect", "reason", "browser_relaunched", "keyed", "consecutive_launch_failures", "consecutive_attestation_refusals"} {
 		if _, ok := resp[k]; !ok {
 			t.Errorf("/ping missing field %q", k)
 		}
+	}
+	if resp["consecutive_attestation_refusals"] != float64(0) {
+		t.Errorf("consecutive_attestation_refusals = %v, want 0 when YouTube refused nothing", resp["consecutive_attestation_refusals"])
 	}
 
 	// The same field on a keyless daemon says the other thing.
@@ -3406,6 +3409,41 @@ func TestPingReportsRefusedLaunch(t *testing.T) {
 	msg, _ := resp["error"].(string)
 	if !strings.Contains(msg, "visitor_data not available") || strings.Contains(msg, "waxseal: ") {
 		t.Errorf("error = %q, want the launch failure without the internal prefix", msg)
+	}
+}
+
+// A tenant whose sessions YouTube refused, every launch having succeeded, is a
+// benign no-session that counts the refused run beside the launch failures, so
+// it does not read like an idle one.
+func TestPingReportsRefusedSessions(t *testing.T) {
+	refused := fmt.Errorf("%w: answered \"attestation required\" at 60.0s", browser.ErrAttestationRefused)
+	s := liveServer(t, keyedOnly, map[string]*fakePlayerSession{"K": {abrURL: "https://r/ok", vd: "vd", establishErr: refused}})
+	proberOf(s, &fakeProber{})
+
+	r := httptest.NewRequest(http.MethodPost, "/player-context", strings.NewReader(`{"video_id":"aqz-KE-bpKQ"}`))
+	r.Header.Set("X-API-Key", "K")
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("/player-context = %d %s, want 502 once the free replacements ran out", w.Code, w.Body)
+	}
+
+	code, resp := pingWith(t, s, "/ping?strict=true", "K")
+	if code != http.StatusOK || resp["ok"] != false || resp["reason"] != PingReasonNoSession {
+		t.Fatalf("probe = %d %v, want 200, ok false, no-session", code, resp)
+	}
+	// Four: the first session and the three replaced at once.
+	if resp["consecutive_attestation_refusals"] != float64(4) {
+		t.Errorf("consecutive_attestation_refusals = %v, want 4", resp["consecutive_attestation_refusals"])
+	}
+	if resp["consecutive_launch_failures"] != float64(0) {
+		t.Errorf("consecutive_launch_failures = %v, want 0: every launch succeeded", resp["consecutive_launch_failures"])
+	}
+	if secs, ok := resp["retry_after_seconds"].(float64); !ok || secs < 1 || secs > 15 {
+		t.Errorf("retry_after_seconds = %v, want the first window's 1 to 15", resp["retry_after_seconds"])
+	}
+	if msg, _ := resp["error"].(string); !strings.Contains(msg, "refused this browser session's attestation") {
+		t.Errorf("error = %q, want the refusal named", msg)
 	}
 }
 

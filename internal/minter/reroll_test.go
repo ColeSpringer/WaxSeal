@@ -535,6 +535,9 @@ func TestRefusedSessionsShowInHealthAndMetrics(t *testing.T) {
 	if snap.ConsecutiveLaunchFailures != 0 {
 		t.Errorf("ConsecutiveLaunchFailures = %d, want 0: every launch succeeded", snap.ConsecutiveLaunchFailures)
 	}
+	if got, want := snap.ConsecutiveAttestationRefusals, refusedFreeRerolls+1; got != want {
+		t.Errorf("ConsecutiveAttestationRefusals = %d, want %d", got, want)
+	}
 
 	metrics := m.MetricsSnapshot()
 	if got := metrics["attestation_refusals"]; got != int64(refusedFreeRerolls+1) {
@@ -542,6 +545,96 @@ func TestRefusedSessionsShowInHealthAndMetrics(t *testing.T) {
 	}
 	if got, ok := metrics["launch_retry_after_secs"].(int); !ok || got <= 0 {
 		t.Errorf("launch_retry_after_secs = %v, want the open window", metrics["launch_retry_after_secs"])
+	}
+	if got := metrics["consecutive_attestation_refusals"]; got != refusedFreeRerolls+1 {
+		t.Errorf("consecutive_attestation_refusals = %v, want %d", got, refusedFreeRerolls+1)
+	}
+}
+
+// The refused run outlasts its wait and the launch of a fresh session, which
+// has not held until it proves, so a reader that asks outside the wait still
+// sees the daemon refused. The proof clears it.
+func TestRefusedRunShowsUntilASessionProves(t *testing.T) {
+	var good atomic.Bool
+	m, _ := newScriptedMinter(func(_ int, fs *fakeSession) {
+		if !good.Load() {
+			fs.establishErr = errAttestation
+		}
+	})
+	ctx := context.Background()
+	if _, _, err := m.PlayerContext(ctx, "vid"); !errors.Is(err, ErrUnproven) {
+		t.Fatalf("PlayerContext = %v, want refused sessions", err)
+	}
+	want := refusedFreeRerolls + 1
+	expireRefusedCooldown(m)
+
+	snap, live, err := m.Health(ctx)
+	if live || !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Health after the wait = live %v, err %v, want no session", live, err)
+	}
+	if snap.LaunchRetryAfterSecs != 0 || snap.ConsecutiveAttestationRefusals != want {
+		t.Errorf("after the wait: LaunchRetryAfterSecs %d, ConsecutiveAttestationRefusals %d, want 0 and %d",
+			snap.LaunchRetryAfterSecs, snap.ConsecutiveAttestationRefusals, want)
+	}
+
+	// A launch that runs no proof, as the background warm-up's and a token's do.
+	good.Store(true)
+	if err := m.Warm(ctx); err != nil {
+		t.Fatalf("Warm: %v", err)
+	}
+	snap, live, err = m.Health(ctx)
+	if !live || err != nil {
+		t.Fatalf("Health with the fresh session = live %v, err %v, want live", live, err)
+	}
+	if snap.ConsecutiveAttestationRefusals != want {
+		t.Errorf("ConsecutiveAttestationRefusals with an unproven session live = %d, want %d", snap.ConsecutiveAttestationRefusals, want)
+	}
+	if got := m.MetricsSnapshot()["consecutive_attestation_refusals"]; got != want {
+		t.Errorf("consecutive_attestation_refusals with an unproven session live = %v, want %d", got, want)
+	}
+
+	if _, _, err := m.PlayerContext(ctx, "vid"); err != nil {
+		t.Fatalf("PlayerContext on the session that proves: %v", err)
+	}
+	if snap, _, _ = m.Health(ctx); snap.ConsecutiveAttestationRefusals != 0 {
+		t.Errorf("ConsecutiveAttestationRefusals after a passing proof = %d, want 0", snap.ConsecutiveAttestationRefusals)
+	}
+	if got := m.MetricsSnapshot()["consecutive_attestation_refusals"]; got != 0 {
+		t.Errorf("consecutive_attestation_refusals after a passing proof = %v, want 0", got)
+	}
+}
+
+// A no-session report quotes a refusal only while the session it retired is
+// the last one. A session launched after it and closed for idleness was never
+// tested, so it is not one YouTube refused; the run still counts the others.
+func TestNoSessionQuotesARefusalOnlyForTheSessionItRetired(t *testing.T) {
+	m, _ := newScriptedMinter(func(_ int, fs *fakeSession) { fs.establishErr = errAttestation })
+	ctx := context.Background()
+	if _, _, err := m.PlayerContext(ctx, "vid"); !errors.Is(err, ErrUnproven) {
+		t.Fatalf("PlayerContext = %v, want refused sessions", err)
+	}
+	expireRefusedCooldown(m)
+	if _, _, err := m.Health(ctx); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("Health after the wait = %v, want the refusal that retired the last session", err)
+	}
+
+	// A token launches a session and proves nothing; the idle timeout closes it.
+	if _, _, err := m.Mint(ctx, "player", "vid"); err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	rewindLastUse(m, 2*time.Hour)
+	if !m.closeIdle(time.Hour) {
+		t.Fatal("closeIdle = false for the unused session")
+	}
+	snap, live, err := m.Health(ctx)
+	if live || !errors.Is(err, ErrNoSession) {
+		t.Fatalf("Health after the idle close = live %v, err %v, want no session", live, err)
+	}
+	if strings.Contains(err.Error(), "refused") {
+		t.Errorf("Health err = %q blames YouTube for a session it never tested", err)
+	}
+	if got, want := snap.ConsecutiveAttestationRefusals, refusedFreeRerolls+1; got != want {
+		t.Errorf("ConsecutiveAttestationRefusals = %d, want %d: no session has proved", got, want)
 	}
 }
 

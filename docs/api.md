@@ -354,9 +354,11 @@ These counters are worth knowing exactly:
   during the bot-check cool-down counts under `unproven_rejections`, as a proof
   cool-down's does.
 - `attestation_refusals` counts the sessions YouTube refused past the preview
-  and the daemon replaced. A count that keeps rising means every identity is
-  refused, which a [timezone](deployment.md#set-the-timezone) far from the
-  daemon's IP causes; `launch_retry_after_secs` then shows the wait.
+  and the daemon replaced, and `consecutive_attestation_refusals` those since a
+  session last passed its streaming proof. A count that keeps rising means
+  every identity is refused, which a [timezone](deployment.md#set-the-timezone)
+  far from the daemon's IP causes; `launch_retry_after_secs` then shows the
+  wait.
 - `unrecognized_login_refusals` counts `LOGIN_REQUIRED` refusals without video
   details that name neither the bot check nor a private video, while the
   language list is pinned (so never under `--headful`). A rising count suggests
@@ -390,7 +392,8 @@ These counters are worth knowing exactly:
   session attests; a launch cut short by a browser death, a relaunch backoff,
   or shutdown moves only `launch_failures`. `launch_retry_after_secs` is what
   is left of the cool-down, `null` when none is open; a run of refused sessions
-  opens the same wait and moves neither failure count.
+  opens the same wait and counts in `consecutive_attestation_refusals`, not in
+  either failure count.
 - `cache_entries` reports **servable** entries (current generation, not yet
   expired). An accepted report takes it to 0. A crash does not, since a token
   outlives its browser: the cache keeps serving until a request that needs the

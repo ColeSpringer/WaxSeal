@@ -105,11 +105,13 @@ type Minter struct {
 	// second one.
 	botCheckRelaunchedAt time.Time
 
-	// refusedStreak counts the sessions in a row whose attestation YouTube
-	// refused (see reroll); refusedAt and refusedCause describe the newest. Past
+	// refusedStreak counts the sessions whose attestation YouTube refused (see
+	// reroll) since one last proved, and refusedAt is when the newest was. Past
 	// refusedFreeRerolls each one holds the next launch back (see
 	// launchWaitLocked). A refused session is published like any other, so
-	// publishing does not clear them: only a passing proof does.
+	// publishing does not clear them: only a passing proof does. refusedCause is
+	// the newest refusal until the next session is published, so noSession
+	// quotes it only for the session it retired.
 	refusedStreak int
 	refusedAt     time.Time
 	refusedCause  error
@@ -1194,6 +1196,7 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 	m.proofCooldownWarnedAt = time.Time{}
 	m.proofFailCause, m.proofFailCooldown = nil, 0
 	m.launchFailStreak, m.launchFailedAt, m.launchFailCause = 0, time.Time{}, nil
+	m.refusedCause = nil // the refused run stands until a proof (see refusedStreak)
 	// A generation bump invalidates every cached token; under m.mu no
 	// new-generation cachePut can precede the clear. The negative cache stays:
 	// an unplayable video remains unplayable across a relaunch.
@@ -2243,13 +2246,19 @@ type HealthSnapshot struct {
 	// back, rounded as /metrics rounds it (0 when none is open).
 	ConsecutiveLaunchFailures int
 	LaunchRetryAfterSecs      int
+	// ConsecutiveAttestationRefusals counts the sessions YouTube refused since
+	// one last proved (see refusedStreak). It is set whatever the probe found,
+	// since a session launched after them has not held until it proves.
+	ConsecutiveAttestationRefusals int
 }
 
 // failHealth is the return value for a non-live Health outcome. It carries the
 // generation, so /ping agrees with /metrics, which reads m.gen (never reset);
 // routing every failure path through it keeps a new one from reporting 0.
-func failHealth(gen uint64, err error) (HealthSnapshot, bool, error) {
-	return HealthSnapshot{Generation: gen}, false, err
+func (m *Minter) failHealth(gen uint64, err error) (HealthSnapshot, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return HealthSnapshot{Generation: gen, ConsecutiveAttestationRefusals: m.refusedStreak}, false, err
 }
 
 // noSession is Health's answer when no session is live. A tenant whose last
@@ -2263,9 +2272,10 @@ func failHealth(gen uint64, err error) (HealthSnapshot, bool, error) {
 func (m *Minter) noSession() (HealthSnapshot, bool, error) {
 	m.mu.Lock()
 	snap := HealthSnapshot{
-		Generation:                m.gen,
-		ConsecutiveLaunchFailures: m.launchFailStreak,
-		LaunchRetryAfterSecs:      ceilSeconds(m.launchWaitLocked(time.Now())),
+		Generation:                     m.gen,
+		ConsecutiveLaunchFailures:      m.launchFailStreak,
+		LaunchRetryAfterSecs:           ceilSeconds(m.launchWaitLocked(time.Now())),
+		ConsecutiveAttestationRefusals: m.refusedStreak,
 	}
 	cause, refused := m.launchFailCause, m.refusedCause
 	m.mu.Unlock()
@@ -2339,7 +2349,7 @@ func (m *Minter) Health(ctx context.Context) (HealthSnapshot, bool, error) {
 		}
 		// Cancellation does not imply that the browser is dead.
 		if ctx.Err() != nil {
-			return failHealth(gen, ctx.Err())
+			return m.failHealth(gen, ctx.Err())
 		}
 		// A failure from a replaced session says nothing about its replacement, so
 		// probe that instead. Guarding on supersession alone, not on which attempt
@@ -2356,7 +2366,7 @@ func (m *Minter) Health(ctx context.Context) (HealthSnapshot, bool, error) {
 		// closed CDP connection, so a dead browser confirms instantly.
 		cerr := m.probe(ctx, sess)
 		if ctx.Err() != nil {
-			return failHealth(gen, ctx.Err())
+			return m.failHealth(gen, ctx.Err())
 		}
 		if m.isSuperseded(sess, gen) {
 			continue
@@ -2381,7 +2391,7 @@ func (m *Minter) Health(ctx context.Context) (HealthSnapshot, bool, error) {
 		m.metrics.ProbeFailures.Add(1)
 		m.retire(gen, "ping probe failed twice: "+cerr.Error(), true)
 		m.mintMu.Unlock()
-		return failHealth(gen, cerr)
+		return m.failHealth(gen, cerr)
 	}
 	// Superseded on every attempt: report a soft no-session with the current
 	// generation, so /ping still shows the last-known N rather than 0.
@@ -2412,6 +2422,7 @@ func (m *Minter) healthSnapshot(sess minterSession, gen uint64) HealthSnapshot {
 	}
 	m.mu.Lock()
 	snap.StreamingSuspect = m.reportSuspectGen == gen && m.reportSuspectGen != 0
+	snap.ConsecutiveAttestationRefusals = m.refusedStreak
 	m.mu.Unlock()
 	return snap
 }
@@ -2607,7 +2618,7 @@ func (m *Minter) MetricsSnapshot() map[string]any {
 		}
 	}
 	cacheN := m.servableCacheEntriesLocked(time.Now())
-	launchFailures := m.launchFailStreak
+	launchFailures, refusedRun := m.launchFailStreak, m.refusedStreak
 	var launchRetrySecs any // nil encodes as JSON null: no cool-down is open
 	if secs := ceilSeconds(m.launchWaitLocked(time.Now())); secs > 0 {
 		launchRetrySecs = secs
@@ -2633,13 +2644,14 @@ func (m *Minter) MetricsSnapshot() map[string]any {
 		"session_age_secs": ageSecs,
 		"cache_entries":    cacheN,
 		// Keep these detail fields present in every state (see the doc comment).
-		"browser_proof_established":   established,
-		"streaming_suspect":           suspect,
-		"streaming_suspect_video":     suspectVideo,
-		"last_browser_proof_outcome":  proofOutcome,
-		"last_browser_proof_age_secs": proofAge,
-		"consecutive_launch_failures": launchFailures,
-		"launch_retry_after_secs":     launchRetrySecs,
+		"browser_proof_established":        established,
+		"streaming_suspect":                suspect,
+		"streaming_suspect_video":          suspectVideo,
+		"last_browser_proof_outcome":       proofOutcome,
+		"last_browser_proof_age_secs":      proofAge,
+		"consecutive_launch_failures":      launchFailures,
+		"launch_retry_after_secs":          launchRetrySecs,
+		"consecutive_attestation_refusals": refusedRun,
 	}
 	for name, v := range m.counterValues() {
 		out[name] = v

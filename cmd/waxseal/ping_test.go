@@ -483,3 +483,50 @@ func TestPingCLINamesARefusedLaunch(t *testing.T) {
 		t.Errorf("idle default mode error = %v, want the plain unhealthy line", err)
 	}
 }
+
+// Sessions YouTube refused leave a daemon whose launches all succeed, so the
+// probe names the refused run as it names failed launches: past the wait, and
+// beside a session launched since that has not proved yet.
+func TestPingCLINamesRefusedSessions(t *testing.T) {
+	fake := &pingFake{}
+	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	fake.answer(http.StatusOK, `{"ok":false,"probe":"tenant","reason":"no-session","consecutive_launch_failures":0,"consecutive_attestation_refusals":4,`+
+		`"error":"no attested session: the last session was retired: YouTube refused this browser session's attestation"}`)
+	if out, err := runPingAgainst(t, addr, "--strict"); err != nil || out != "ok (reason=no-session, consecutive_attestation_refusals=4)\n" {
+		t.Errorf("strict = (%q, %v), want the run counted", out, err)
+	}
+	_, err := runPingAgainst(t, addr)
+	if err == nil {
+		t.Fatal("default mode: want an error, the daemon has no session")
+	}
+	for _, want := range []string{"reason=no-session", "consecutive_attestation_refusals=4", "refused this browser session's attestation"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("default mode error = %q, want it to contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "consecutive_launch_failures") {
+		t.Errorf("default mode error = %q, names a launch count that is 0", err)
+	}
+
+	fake.answer(http.StatusOK, `{"ok":true,"probe":"tenant","attest":"integrity","reason":"ok","consecutive_launch_failures":0,"consecutive_attestation_refusals":4}`)
+	for _, args := range [][]string{nil, {"--strict"}} {
+		if out, err := runPingAgainst(t, addr, args...); err != nil || out != "ok (attest=integrity, consecutive_attestation_refusals=4)\n" {
+			t.Errorf("unproven session %v = (%q, %v), want the run counted", args, out, err)
+		}
+	}
+
+	// Asleep under --idle-timeout, as a daemon is long after its refusals: both
+	// modes say so beside the count.
+	fake.answer(http.StatusOK, `{"ok":false,"probe":"tenant","reason":"no-session","browser_idle":true,"consecutive_launch_failures":0,`+
+		`"consecutive_attestation_refusals":4,"error":"no attested session"}`)
+	if out, err := runPingAgainst(t, addr, "--strict"); err != nil || out != "ok (reason=no-session, consecutive_attestation_refusals=4, browser idle)\n" {
+		t.Errorf("idle strict = (%q, %v), want the run and the idle browser", out, err)
+	}
+	want := `unhealthy: status=200 ok=false reason=no-session (browser idle) consecutive_attestation_refusals=4 error="no attested session"`
+	if _, err := runPingAgainst(t, addr); err == nil || err.Error() != want {
+		t.Errorf("idle default mode error = %v, want %s", err, want)
+	}
+}

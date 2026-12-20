@@ -87,7 +87,9 @@ warm session. The reasons are:
   session launches fail (see [Errors](api.md#errors)) reads the same, whatever
   failed, with `consecutive_launch_failures` above 0, the failure in `error`,
   and `retry_after_seconds` while the cool-down is open. So does a session the
-  [idle timeout](#idle-timeout) closed.
+  [idle timeout](#idle-timeout) closed. A tenant whose sessions YouTube
+  refused reads like one whose launches fail, with
+  `consecutive_attestation_refusals` above 0 in place of the launch count.
 - `busy`: benign. The probe failed twice while a request held the page, so
   nothing was retired; the next probe re-checks once that request finishes.
 - `probe-failed`: this probe confirmed a loss, logged at `warn`.
@@ -118,6 +120,10 @@ probe's `--key` fails the probe rather than downgrading it.
 Alert only on `probe-failed`; a caller that disconnects mid-probe never
 produces one. A `consecutive_launch_failures` that keeps growing means
 launches keep failing, and `error` says where: at YouTube, or in the browser.
+`consecutive_attestation_refusals`, in every tenant answer, counts the
+sessions YouTube refused since one last passed its streaming proof, so it stays
+above 0 after the wait; check the [timezone](deployment.md#set-the-timezone)
+first.
 For status-code-only checks (k8s, `curl -f`, HAProxy), `?strict=true` (or a
 bare `?strict`) maps `probe-failed` to **503** and keeps `no-session`, `busy`,
 and healthy at **200**; `waxseal ping --strict` does the same. A value
