@@ -12,6 +12,10 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	// Legacy tz database names (US/Central, CET), which Chromium takes and
+	// Debian 13's zoneinfo leaves out: the log clock and the browser
+	// package's check of TZ read them from here.
+	_ "time/tzdata"
 
 	"github.com/spf13/cobra"
 )

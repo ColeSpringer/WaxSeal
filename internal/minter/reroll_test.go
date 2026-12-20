@@ -181,18 +181,21 @@ func TestRefusedSessionsBackOffPastTheFreeRerolls(t *testing.T) {
 	}
 }
 
-// Once the free re-rolls are spent the log names the daemon's timezone, the
-// one setting known to get every identity refused. It stays quiet before
-// that: a refusal or two is an identity's bad draw, not the daemon's setup.
+// Once the free re-rolls are spent the log names the browser's timezone, the
+// one setting known to get every identity refused. It is the zone the
+// session's browser reported, not the daemon's own clock, which can resolve
+// TZ differently. It stays quiet before that: a refusal or two is an
+// identity's bad draw, not the daemon's setup.
 func TestPersistentRefusalsNameTheTimezone(t *testing.T) {
 	const hint = "check TZ"
+	t.Setenv("TZ", "Japan")
 	var logs bytes.Buffer
 	var launches atomic.Int64
 	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
 	// The first session is refused, the second proves, and every one after
 	// that is refused.
 	m.launch = func(context.Context) (minterSession, error) {
-		fs := &fakeSession{mint: okMint}
+		fs := &fakeSession{mint: okMint, id: browser.Identity{VisitorData: "vd", Timezone: "Asia/Tokyo"}}
 		if n := launches.Add(1); n != 2 {
 			fs.establishErr = errAttestation
 		}
@@ -216,8 +219,8 @@ func TestPersistentRefusalsNameTheTimezone(t *testing.T) {
 	if got := strings.Count(logs.String(), hint); got != 1 {
 		t.Errorf("the timezone hint was logged %d times, want once, when the wait opened:\n%s", got, logs.String())
 	}
-	if !strings.Contains(logs.String(), "timezone=") || !strings.Contains(logs.String(), "utc_offset=") {
-		t.Errorf("the hint does not state the timezone:\n%s", logs.String())
+	if !strings.Contains(logs.String(), "browser_timezone=Asia/Tokyo") || !strings.Contains(logs.String(), "TZ=Japan") {
+		t.Errorf("the hint does not state the browser's timezone and TZ:\n%s", logs.String())
 	}
 }
 

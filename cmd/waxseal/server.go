@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -283,25 +282,6 @@ const retiredMintSeparationEnv = "WAXSEAL_MINT_SEPARATION"
 func warnRetiredEnv(logger *slog.Logger) {
 	if strings.TrimSpace(os.Getenv(retiredMintSeparationEnv)) != "" {
 		logger.Warn(retiredMintSeparationEnv + " is set but no longer used; the daemon keeps no mint separation, so remove it")
-	}
-}
-
-// warnUnknownTimezone says so when TZ names no timezone the system knows.
-// Chromium inherits TZ and runs such a name as UTC, and YouTube refuses
-// sessions whose timezone is far from the daemon's address. Linux only, where
-// that fallback was measured.
-func warnUnknownTimezone(logger *slog.Logger) {
-	if runtime.GOOS != "linux" {
-		return
-	}
-	tz := os.Getenv("TZ")
-	// glibc's ":" form and a path name a file, not a zone.
-	name := strings.TrimPrefix(tz, ":")
-	if name == "" || strings.HasPrefix(name, "/") {
-		return
-	}
-	if _, err := time.LoadLocation(name); err != nil {
-		logger.Warn("TZ names no timezone this system knows, so the browser runs in UTC; set it to a tz database name near the daemon's address", "TZ", tz)
 	}
 }
 
@@ -653,7 +633,6 @@ func runServer(cmd *cobra.Command, o *serverOpts) error {
 		return failStartup(logger, err)
 	}
 	warnRetiredEnv(logger)
-	warnUnknownTimezone(logger)
 	idleTimeout, err := resolveIdleTimeout(cmd, o, logger)
 	if err != nil {
 		return failStartup(logger, err)

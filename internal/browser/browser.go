@@ -235,6 +235,7 @@ type Identity struct {
 	Webdriver     bool   `json:"navigator_webdriver"` // must be false; true means an automation artifact leaked
 	Cookies       int    `json:"cookie_count"`
 	STS           int    `json:"signature_timestamp"` // from base.js; required or /player returns UNPLAYABLE
+	Timezone      string `json:"timezone"`            // the zone the browser runs in, as it reports it; empty if unread
 }
 
 // pageDriver is the slice of *cdp.Page a Session drives. Declaring it here
@@ -586,6 +587,9 @@ func setupSession(ctx context.Context, browser *cdp.Browser, videoID string, opt
 // prepare is setupSession after the page exists: every stage a pageDriver can
 // run, so the offline tests drive it with a scripted page.
 func (s *Session) prepare(ctx context.Context, videoID string, opts Options, uaCache *uaOverrideCache) (err error) {
+	// On the blank page, before anything of YouTube's loads.
+	zone := s.readTimezone(ctx)
+
 	// Bypass CSP so the injected bundle's new Function(interpreter) can run on the
 	// youtube.com origin (which otherwise forbids unsafe-eval).
 	if err = s.page.SetBypassCSP(true); err != nil {
@@ -642,6 +646,7 @@ func (s *Session) prepare(ctx context.Context, videoID string, opts Options, uaC
 	if err = s.captureIdentity(navCtx, landingURL); err != nil {
 		return err
 	}
+	s.id.Timezone = zone
 	// signatureTimestamp is mandatory: a /player request without it returns
 	// UNPLAYABLE regardless of the token, so it must be captured before any consume.
 	if err = s.captureSTS(navCtx); err != nil {
@@ -655,7 +660,8 @@ func (s *Session) prepare(ctx context.Context, videoID string, opts Options, uaC
 		"client_version", s.id.ClientVersion,
 		"webdriver", s.id.Webdriver,
 		"cookies", s.id.Cookies,
-		"sts", s.id.STS)
+		"sts", s.id.STS,
+		"timezone", s.id.Timezone)
 	if s.id.Webdriver {
 		return &localFault{errors.New("waxseal: navigator.webdriver is true; automation artifact leaked")}
 	}
@@ -668,6 +674,46 @@ func (s *Session) prepare(ctx context.Context, videoID string, opts Options, uaC
 		return markLocal(ctx, err)
 	}
 	return nil
+}
+
+// timezoneJS reads the zone the browser runs in. Chromium resolves TZ through
+// its own ICU data, not the system's zoneinfo, so it knows names the system
+// can lack (US/Central, CET, PST) and only it can say whether a name took.
+const timezoneJS = `() => Intl.DateTimeFormat().resolvedOptions().timeZone`
+
+// unknownTimezone is what Chromium reports when it does not know its
+// timezone, such as a misspelled TZ or a path; it then runs in UTC.
+const unknownTimezone = "Etc/Unknown"
+
+// tzWarnOnce keeps the TZ warning to one per process: every session's browser
+// inherits the same TZ and reaches the same verdict, and each session's
+// identity line still names the zone.
+var tzWarnOnce sync.Once
+
+// readTimezone returns the zone the browser runs in, or "" when the page
+// cannot say. It warns when that may not be the zone meant: YouTube refuses a
+// browser whose timezone is far from the daemon's address.
+func (s *Session) readTimezone(ctx context.Context) string {
+	res, err := s.page.Context(ctx).Eval(timezoneJS)
+	if err != nil {
+		s.log.Debug("waxseal: could not read the browser's timezone", "err", err)
+		return ""
+	}
+	zone, tz := res.Str(), os.Getenv("TZ")
+	_, tzErr := time.LoadLocation(strings.TrimPrefix(tz, ":"))
+	var msg string
+	switch {
+	case zone == unknownTimezone:
+		msg = "waxseal: the browser runs in UTC because Chromium does not know its timezone; set TZ to a tz database name near the daemon's address"
+	case tz != "" && tzErr != nil:
+		// ICU also takes old abbreviations, some for zones nobody means (BST
+		// is Asia/Dhaka), and runs a POSIX rule string in the system's zone.
+		msg = "waxseal: TZ is not a tz database name, so the browser may not run in the zone meant; set TZ to a tz database name near the daemon's address"
+	}
+	if msg != "" {
+		tzWarnOnce.Do(func() { s.log.Warn(msg, "TZ", tz, "browser_timezone", zone) })
+	}
+	return zone
 }
 
 // landingPlayabilityJS reads the watch page's own player response status.

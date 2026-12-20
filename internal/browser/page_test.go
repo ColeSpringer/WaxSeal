@@ -1,12 +1,14 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +54,13 @@ func jsStringified(t *testing.T, v any) fakeStep {
 		t.Fatalf("marshal scripted string: %v", err)
 	}
 	return fakeStep{value: outer}
+}
+
+// jsString scripts a bare JSON string, which is what the timezone snippet
+// returns.
+func jsString(s string) fakeStep {
+	v, _ := json.Marshal(s)
+	return fakeStep{value: v}
 }
 
 // jsErr scripts an Eval failure, the way a CDP hiccup or a closed page surfaces.
@@ -1226,6 +1235,69 @@ func TestPrepareLeavesYouTubeFailuresUnmarked(t *testing.T) {
 	}
 	if s.client == nil || s.id.VisitorData != "VD" {
 		t.Errorf("session = (client=%v, vd=%q), want the client built and the identity held", s.client != nil, s.id.VisitorData)
+	}
+}
+
+// The identity carries the zone Chromium runs in, read first, on the blank
+// page. Chromium resolves TZ through its own ICU data, which knows names the
+// system's zoneinfo can lack, so only its answer says whether the name took.
+// A name it does not know runs in UTC as Etc/Unknown. One that is no tz
+// database name can still resolve, to a zone nobody meant (BST is Asia/Dhaka)
+// or to the system's own, so that warns too. Every session's browser reaches
+// the same verdict, so it is logged once. No TZ, the native default, and a
+// page that cannot say warn about nothing.
+func TestPrepareReadsTheBrowserTimezone(t *testing.T) {
+	for _, tc := range []struct {
+		name, tz string
+		step     fakeStep
+		want     string
+		warning  string // "" for none
+	}{
+		{"no TZ", "", jsString("America/Chicago"), "America/Chicago", ""},
+		{"a legacy name", "US/Central", jsString("America/Chicago"), "America/Chicago", ""},
+		{"a name Chromium does not know", "Asia/Tokio", jsString(unknownTimezone), unknownTimezone, "Chromium does not know its timezone"},
+		{"an abbreviation", "BST", jsString("Asia/Dhaka"), "Asia/Dhaka", "TZ is not a tz database name"},
+		{"a page that cannot say", "BST", jsErr(errors.New("Runtime.callFunctionOn: refused")), "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TZ", tc.tz)
+			if tc.tz == "" {
+				os.Unsetenv("TZ") // t.Setenv restores it afterwards
+			}
+			tzWarnOnce = sync.Once{} // as in a fresh process
+			var logs bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			// Two sessions, as a recycle or a second tenant makes.
+			for range 2 {
+				page := newFakePage(map[string][]fakeStep{
+					timezoneJS:        {tc.step},
+					identityCaptureJS: {jsStringified(t, identityPayload("VD", "2.99"))},
+				})
+				s := newFakeSession(page)
+				s.log = log
+				if err := s.prepare(context.Background(), "vid", withDefaults(Options{Logger: log}), &uaOverrideCache{}); err != nil {
+					t.Fatalf("prepare: %v", err)
+				}
+				if got := s.Identity().Timezone; got != tc.want {
+					t.Errorf("Identity().Timezone = %q, want %q", got, tc.want)
+				}
+				if page.calls[0].js != timezoneJS {
+					t.Errorf("first eval = %.40q, want the timezone read, before anything navigates", page.calls[0].js)
+				}
+			}
+			var warnings []string
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, "TZ=") {
+					warnings = append(warnings, line)
+				}
+			}
+			switch {
+			case tc.warning == "" && len(warnings) > 0:
+				t.Errorf("warned about the timezone, want no warning:\n%s", logs.String())
+			case tc.warning != "" && (len(warnings) != 1 || !strings.Contains(warnings[0], tc.warning) || !strings.Contains(warnings[0], "TZ="+tc.tz)):
+				t.Errorf("timezone warnings = %q, want one saying %q and naming TZ=%s", warnings, tc.warning, tc.tz)
+			}
+		})
 	}
 }
 

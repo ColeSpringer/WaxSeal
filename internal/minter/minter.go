@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -801,16 +802,23 @@ func (m *Minter) retireRefused(gen uint64, what string, refused error) time.Dura
 	m.refusedStreak++
 	m.refusedAt, m.refusedCause = now, refused
 	streak, wait := m.refusedStreak, max(0, m.refusedWaitLocked(now))
+	sess := m.sess
+	if m.gen != gen {
+		sess = nil
+	}
 	m.mu.Unlock()
 	m.log.Warn("minter: YouTube refused this session's attestation; only a fresh identity answers that",
 		"what", what, "gen", gen, "refused_in_a_row", streak, "next_launch_in", wait.Round(time.Millisecond), "err", refused)
 	if wait > 0 {
-		// Chromium inherits the daemon's timezone, the one setting known to
-		// get every identity refused: a container's is UTC unless TZ says
-		// otherwise.
-		zone, offset := time.Now().Zone()
+		// The browser's timezone is the one setting known to get every
+		// identity refused. Name the zone the browser reported: Chromium
+		// resolves TZ through its own data, so the daemon's clock can differ.
+		var zone string
+		if sess != nil {
+			zone = sess.Identity().Timezone
+		}
 		m.log.Warn("minter: YouTube keeps refusing this daemon's sessions; it refuses a browser whose timezone is far from where its address appears to be, so check TZ",
-			"timezone", zone, "utc_offset", (time.Duration(offset) * time.Second).String())
+			"browser_timezone", zone, "TZ", os.Getenv("TZ"))
 	}
 	// Whether a launch follows is the caller's to say, so the reason claims
 	// none; a wait is certain.

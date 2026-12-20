@@ -49,7 +49,10 @@ WAXSEAL_TZ=Europe/Berlin
 
 The value is a tz database name. Any zone within a couple of hours of the IP's
 own works. That is the host's zone unless a VPN or proxy moves the IP, and then
-it is the zone of the exit.
+it is the zone of the exit. Each session's `waxseal: identity` log line names
+the zone the browser runs in, and the daemon warns when `TZ` is not a tz
+database name: the browser runs a misspelled one in UTC, and reads some
+abbreviations as zones nobody means (`BST` as Asia/Dhaka).
 `consecutive_attestation_refusals` in `/ping` (with a tenant key on a keyed
 daemon) counts the sessions YouTube refused since one last passed its streaming
 proof, and the daemon's log names the timezone when they keep coming.
