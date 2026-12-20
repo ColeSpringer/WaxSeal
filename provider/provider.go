@@ -44,7 +44,7 @@ const (
 // APIError.Message can be kilobytes of CDP trace, and these strings print into
 // WaxTap's CLI hints.
 const (
-	reasonRunes = 200
+	reasonRunes = 512
 	codeRunes   = 64
 )
 

@@ -1004,10 +1004,14 @@ func clampErrText(s string) string {
 	return s[:maxErrTextBytes] + "... [truncated]"
 }
 
-// presentErr strips the internal "waxseal: " prefix of package errors, as the
-// CLI's renderError does, embedded copies included ("mint failed: waxseal: x"
-// becomes "mint failed: x"), then clamps.
-func presentErr(s string) string { return clampErrText(strings.ReplaceAll(s, "waxseal: ", "")) }
+// internalTags are the package prefixes error text drops before a consumer
+// reads it: "waxseal: " and the DevTools layer's "cdp: ".
+var internalTags = strings.NewReplacer("waxseal: ", "", "cdp: ", "")
+
+// presentErr strips the internal tags, as the CLI's renderError does, embedded
+// copies included ("mint failed: waxseal: x" becomes "mint failed: x"), then
+// clamps.
+func presentErr(s string) string { return clampErrText(internalTags.Replace(s)) }
 
 // decodeErrMsg returns a stable client-facing message for a JSON decoding error
 // without exposing Go type information.

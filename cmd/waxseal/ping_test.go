@@ -292,11 +292,11 @@ func TestPingCLIDaemonProbe(t *testing.T) {
 	}
 
 	// Browser confirmed unresponsive: a failure in both modes.
-	fake.answer(http.StatusServiceUnavailable, `{"ok":false,"probe":"daemon","reason":"probe-failed","error":"cdp: Browser.getVersion: context deadline exceeded"}`)
+	fake.answer(http.StatusServiceUnavailable, `{"ok":false,"probe":"daemon","reason":"probe-failed","error":"Browser.getVersion: context deadline exceeded"}`)
 	if _, err := run(true); err == nil {
 		t.Error("probe-failed strict (503): want error")
 	}
-	fake.answer(http.StatusOK, `{"ok":false,"probe":"daemon","reason":"probe-failed","error":"cdp: Browser.getVersion: context deadline exceeded"}`)
+	fake.answer(http.StatusOK, `{"ok":false,"probe":"daemon","reason":"probe-failed","error":"Browser.getVersion: context deadline exceeded"}`)
 	if _, err := run(false); err == nil {
 		t.Error("probe-failed non-strict: want error")
 	}

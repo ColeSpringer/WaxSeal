@@ -2227,6 +2227,8 @@ func TestPresentErr(t *testing.T) {
 		"waxseal: boom":              "boom",
 		"mint failed: waxseal: boom": "mint failed: boom",
 		"no prefix here":             "no prefix here",
+		// A launch on a host whose DNS is down, and its DevTools layer's tag.
+		"mint failed: waxseal: navigate landing page: cdp: navigate https://www.youtube.com/watch?v=aqz-KE-bpKQ: net::ERR_NAME_NOT_RESOLVED": "mint failed: navigate landing page: navigate https://www.youtube.com/watch?v=aqz-KE-bpKQ: net::ERR_NAME_NOT_RESOLVED",
 	} {
 		if got := presentErr(in); got != want {
 			t.Errorf("presentErr(%q) = %q, want %q", in, got, want)
@@ -2235,6 +2237,45 @@ func TestPresentErr(t *testing.T) {
 	long := strings.Repeat("x", maxErrTextBytes+100)
 	if got := presentErr(long); !strings.HasSuffix(got, "... [truncated]") {
 		t.Errorf("presentErr did not clamp oversized text (len=%d)", len(got))
+	}
+}
+
+// A failure the minter words itself reaches the consumer without an internal
+// package tag, and without repeating what the handler's own prefix says.
+func TestMinterFailuresReadWithoutPackageTag(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sess       *fakePlayerSession
+		path, body string
+		want       string
+	}{
+		{
+			name: "a mint the relaunched session failed too",
+			sess: &fakePlayerSession{abrURL: "https://r/ok", vd: "vd", mintErr: errors.New("mint boom")},
+			path: "/get_pot", body: `{"content_binding":"vd"}`,
+			want: "mint failed: on a relaunched session: mint boom",
+		},
+		{
+			name: "a context the relaunched session failed too",
+			sess: &fakePlayerSession{abrURL: "https://r/ok", vd: "vd", pcErr: errors.New("extract failed")},
+			path: "/player-context", body: `{"video_id":"aqz-KE-bpKQ"}`,
+			want: "player-context failed: on a relaunched session: extract failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": tc.sess})
+			r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("X-API-Key", "K")
+			w := httptest.NewRecorder()
+			s.routes().ServeHTTP(w, r)
+			var env errEnvelope
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode %s: %v", w.Body, err)
+			}
+			if w.Code != http.StatusBadGateway || env.Error != tc.want {
+				t.Errorf("%s = %d %q, want %d %q", tc.path, w.Code, env.Error, http.StatusBadGateway, tc.want)
+			}
+		})
 	}
 }
 

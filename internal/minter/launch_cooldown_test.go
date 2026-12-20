@@ -539,7 +539,7 @@ func TestSelfTestMintFailureIsNamed(t *testing.T) {
 	if !errors.Is(err, ErrSelfTestMint) {
 		t.Fatalf("SelfTest = %v, want ErrSelfTestMint", err)
 	}
-	if want := "minter: self-test mint failed after 3 attempts: minter gone"; err.Error() != want {
+	if want := "waxseal: self-test mint failed after 3 attempts: minter gone"; err.Error() != want {
 		t.Errorf("SelfTest error = %q, want %q", err, want)
 	}
 }

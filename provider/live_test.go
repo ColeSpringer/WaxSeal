@@ -74,6 +74,10 @@ func TestFailedLaunchPingHTTP(t *testing.T) {
 	if health.LaunchFailures < 1 {
 		t.Errorf("LaunchFailures = %d, want the failed launch counted", health.LaunchFailures)
 	}
+	// No session got as far as YouTube's verdict, so none was refused.
+	if health.AttestationRefusals != 0 {
+		t.Errorf("AttestationRefusals = %d, want 0: a failed launch is not a refused session", health.AttestationRefusals)
+	}
 	if health.RetryAfter <= 0 || health.RetryAfter > refusal.RetryAfter {
 		t.Errorf("RetryAfter = %v, want what is left of the refusal's %v", health.RetryAfter, refusal.RetryAfter)
 	}
@@ -82,6 +86,9 @@ func TestFailedLaunchPingHTTP(t *testing.T) {
 	const cause = "ERR_NAME_NOT_RESOLVED"
 	if !strings.Contains(health.Error, cause) {
 		t.Errorf("Error = %q, want the failed launch's cause, %s", health.Error, cause)
+	}
+	if strings.Contains(health.Error, "cdp: ") {
+		t.Errorf("Error = %q, want it without the DevTools layer's tag", health.Error)
 	}
 }
 

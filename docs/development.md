@@ -34,7 +34,9 @@ include the full-length WEB SABR download
 `WAXSEAL_E2E_LOG_LEVEL=debug` adds the in-process daemon's debug logs to
 `go test -v` output. `WAXSEAL_E2E_MULTITRACK_VIDEO=<id>` names a multi-track
 video for the multitrack subtest of `TestPlayerContextFieldsHTTP`, which skips
-without one.
+without one. `WAXSEAL_E2E_REFUSED_TZ=<zone>` names a timezone YouTube refuses
+sessions in from this host's address (`Asia/Tokyo` from the Americas) for
+`TestRefusedSessionsPingHTTP`, which skips without one.
 
 The `client` package is a reusable, consumer-agnostic HTTP client; the
 `provider/` module adapts it to the token-provider interface a streaming

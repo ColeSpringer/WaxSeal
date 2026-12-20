@@ -18,13 +18,17 @@ type usageError struct{ msg string }
 func (e *usageError) Error() string { return e.msg }
 
 // renderError writes err on one line with a single "waxseal: " prefix, removing
-// the copies that internal errors already carry.
+// the copies that internal errors already carry and the DevTools layer's
+// "cdp: ", as the daemon's error text does.
 func renderError(w io.Writer, err error) {
 	if err == nil {
 		return
 	}
-	fmt.Fprintf(w, "waxseal: %s\n", strings.ReplaceAll(err.Error(), "waxseal: ", ""))
+	fmt.Fprintf(w, "waxseal: %s\n", internalTags.Replace(err.Error()))
 }
+
+// internalTags are the package prefixes renderError drops.
+var internalTags = strings.NewReplacer("waxseal: ", "", "cdp: ", "")
 
 // exitCodeFor maps usage errors to 2, unavailable videos to 3, interrupts to 130,
 // and all other failures to 1. A bot check exits 1: it describes the browser

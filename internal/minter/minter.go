@@ -387,7 +387,7 @@ var ErrLaunchCooldown = errors.New("waxseal: session launch is cooling down")
 
 // ErrSelfTestMint reports that SelfTest attested a session and then could not
 // mint with it, which no answer from YouTube explains.
-var ErrSelfTestMint = errors.New("minter: self-test mint failed")
+var ErrSelfTestMint = errors.New("waxseal: self-test mint failed")
 
 // RetryAfterError wraps a refusal the daemon expects to lift on its own and says
 // how long the caller should wait before asking again: the rest of a cool-down,
@@ -1703,7 +1703,7 @@ func (m *Minter) mintContentToken(ctx context.Context, videoID string, fresh boo
 		return browser.MintResult{}, false, err
 	}
 	if pc.POToken == "" {
-		return browser.MintResult{}, false, fmt.Errorf("minter: the context for the video carried no stream token")
+		return browser.MintResult{}, false, errors.New("waxseal: the context for the video carried no stream token")
 	}
 	return contentToken(pc.POToken, videoID), false, nil
 }
@@ -1723,7 +1723,7 @@ func (m *Minter) mintOnReplacement(ctx context.Context, binding string) (browser
 			return browser.MintResult{}, 0, ctx.Err()
 		}
 		m.metrics.MintFailures.Add(1)
-		return browser.MintResult{}, 0, fmt.Errorf("minter: mint failed after relaunch: %w", err)
+		return browser.MintResult{}, 0, fmt.Errorf("waxseal: on a relaunched session: %w", err)
 	}
 	return res, gen, nil
 }
@@ -1907,7 +1907,7 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 				"gen", gen, "video_id", videoID, "err", err)
 			return browser.PlayerContext{}, gen, botCheckRefusal(err)
 		}
-		return browser.PlayerContext{}, gen, fmt.Errorf("minter: player-context failed after relaunch: %w", err)
+		return browser.PlayerContext{}, gen, fmt.Errorf("waxseal: on a relaunched session: %w", err)
 	}
 	return m.playerContextServed(videoID, pc, gen)
 }

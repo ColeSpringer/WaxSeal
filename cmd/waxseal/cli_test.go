@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -740,6 +741,12 @@ func TestRenderError(t *testing.T) {
 	if got := b.String(); got != "waxseal: player-context: video unplayable\n" {
 		t.Errorf("renderError did not collapse the inner prefix: %q", got)
 	}
+	// The DevTools layer's tag goes too, as the daemon drops it.
+	b.Reset()
+	renderError(&b, errors.New("waxseal: navigate landing page: cdp: navigate https://www.youtube.com/watch?v=aqz-KE-bpKQ: net::ERR_NAME_NOT_RESOLVED"))
+	if got, want := b.String(), "waxseal: navigate landing page: navigate https://www.youtube.com/watch?v=aqz-KE-bpKQ: net::ERR_NAME_NOT_RESOLVED\n"; got != want {
+		t.Errorf("renderError = %q, want %q", got, want)
+	}
 	b.Reset()
 	renderError(&b, nil)
 	if b.Len() != 0 {
@@ -789,6 +796,33 @@ func TestWarnRetiredEnv(t *testing.T) {
 			var buf bytes.Buffer
 			warnRetiredEnv(slog.New(slog.NewTextHandler(&buf, nil)))
 			if got := strings.Contains(buf.String(), "WAXSEAL_MINT_SEPARATION is set but no longer used"); got != tc.warns {
+				t.Errorf("warned = %v, want %v (log %q)", got, tc.warns, buf.String())
+			}
+		})
+	}
+}
+
+// A TZ that names no timezone is said so at startup, since Chromium runs it as
+// UTC; a zone, glibc's file form, or no TZ says nothing.
+func TestWarnUnknownTimezone(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the check runs on Linux, where Chromium's fallback to UTC was measured")
+	}
+	for _, tc := range []struct {
+		name, tz string
+		warns    bool
+	}{
+		{name: "empty"},
+		{name: "a zone", tz: "America/Chicago"},
+		{name: "glibc's file form", tz: ":/etc/localtime"},
+		{name: "a misspelled zone", tz: "Asia/Tokio", warns: true},
+		{name: "a space for an underscore", tz: "America/Los Angeles", warns: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TZ", tc.tz)
+			var buf bytes.Buffer
+			warnUnknownTimezone(slog.New(slog.NewTextHandler(&buf, nil)))
+			if got := strings.Contains(buf.String(), "level=WARN"); got != tc.warns {
 				t.Errorf("warned = %v, want %v (log %q)", got, tc.warns, buf.String())
 			}
 		})

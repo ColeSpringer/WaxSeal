@@ -673,6 +673,25 @@ func TestProviderTranslatesRefusals(t *testing.T) {
 		}
 	})
 
+	t.Run("a refused session's account arrives whole", func(t *testing.T) {
+		// What the daemon answers inside the wait its fourth refused session
+		// opened. Its end says what YouTube did.
+		const account = `player-context failed: session launch is cooling down (sessions YouTube refused in a row: 4): YouTube refused this browser session's attestation: YouTube answered the browser's own player "attestation required" at 100.0s (buffered end 20.0), past the 70s preview`
+		// The wait earns a retry; skip serving it.
+		defer provider.SetSleepForTest(func(context.Context, time.Duration) error { return nil })()
+		p, done := newProvider(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "15")
+			w.WriteHeader(http.StatusBadGateway)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": account, "code": "player-context-failed", "retry_after_seconds": 15})
+		})
+		defer done()
+
+		_, err := p.ProvidePlayerContext(context.Background(), "VID")
+		if sre := sidecarResponseErr(t, err); sre.Reason != account {
+			t.Errorf("reason = %q, want the daemon's whole account", sre.Reason)
+		}
+	})
+
 	t.Run("a long reason is capped", func(t *testing.T) {
 		long := strings.Repeat("é", 4<<10)
 		p, done := newProvider(func(w http.ResponseWriter, _ *http.Request) {
@@ -683,8 +702,8 @@ func TestProviderTranslatesRefusals(t *testing.T) {
 
 		_, err := p.ProvidePlayerContext(context.Background(), "VID")
 		sre := sidecarResponseErr(t, err)
-		if n := len([]rune(sre.Reason)); n != 201 { // 200 runes plus the ellipsis
-			t.Errorf("reason runes = %d, want 200 plus an ellipsis", n)
+		if n := len([]rune(sre.Reason)); n != 513 { // 512 runes plus the ellipsis
+			t.Errorf("reason runes = %d, want 512 plus an ellipsis", n)
 		}
 		if !strings.HasSuffix(sre.Reason, "…") {
 			t.Errorf("reason = %q, want it to end in an ellipsis", sre.Reason)
