@@ -649,6 +649,25 @@ func TestProviderTranslatesRefusals(t *testing.T) {
 		}
 	})
 
+	// An age gate shares its status with a private video and a sign-in wall, so
+	// the daemon's text decides.
+	t.Run("an age gate classifies as age-restricted", func(t *testing.T) {
+		p, done := newProvider(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   `video unplayable: Sign in to confirm your age (player onError 150) (playabilityStatus "LOGIN_REQUIRED")`,
+				"code":    "video-unavailable",
+				"details": "LOGIN_REQUIRED",
+			})
+		})
+		defer done()
+
+		_, err := p.ProvidePlayerContext(context.Background(), "VID")
+		if !errors.Is(err, waxtap.ErrAgeRestricted) || errors.Is(err, waxtap.ErrLoginRequired) {
+			t.Errorf("err = %v, want it to classify as age-restricted and not as a sign-in wall", err)
+		}
+	})
+
 	t.Run("a refusal about the daemon states its wait and is not a verdict", func(t *testing.T) {
 		p, done := newProvider(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "61")

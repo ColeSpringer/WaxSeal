@@ -7,13 +7,13 @@ require (
 	// is ignored there: keep it at a pushed commit carrying every root member
 	// this module uses, and move it to the tag after each root release.
 	github.com/colespringer/waxseal v1.7.2
-	github.com/colespringer/waxtap/v3 v3.10.1
+	github.com/colespringer/waxtap/v3 v3.11.0
 	google.golang.org/protobuf v1.36.12 // the e2e suite decodes xtags with it
 )
 
 require (
-	github.com/colespringer/waxflow v0.0.0-20261213001029-6ddab6013769 // indirect
-	github.com/colespringer/waxlabel v1.13.1 // indirect
+	github.com/colespringer/waxflow v0.0.0-20261224151604-a9e259607574 // indirect
+	github.com/colespringer/waxlabel v1.15.0 // indirect
 	github.com/dlclark/regexp2/v2 v2.12.0 // indirect
 	github.com/dop251/goja v0.0.0-20261103214539-f5d1d0025744 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.4+incompatible // indirect

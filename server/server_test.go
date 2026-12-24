@@ -2735,6 +2735,40 @@ func TestPlayerContextLiveBroadcastMaps422AndCaches(t *testing.T) {
 	}
 }
 
+// YouTube refuses a private video and an age-gated one with the same status, so
+// a consumer tells them apart by YouTube's reason in the error text. A repeat
+// from the negative cache carries it too.
+func TestPlayerContextUnplayableErrorCarriesYouTubesReason(t *testing.T) {
+	for _, reason := range []string{"Private video", "Sign in to confirm your age"} {
+		sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "vd",
+			pcErr: &browser.UnplayableError{Status: "LOGIN_REQUIRED", Detail: reason + " (player onError 150)"}}
+		s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+
+		for _, from := range []string{"the page", "the negative cache"} {
+			w := playerContextReq(s, "aqz-KE-bpKQ")
+			if w.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("%q from %s: status = %d, body = %s, want 422", reason, from, w.Code, w.Body)
+			}
+			var env struct {
+				Error   string `json:"error"`
+				Details string `json:"details"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if env.Details != "LOGIN_REQUIRED" {
+				t.Errorf("%q from %s: details = %q, want the playability status", reason, from, env.Details)
+			}
+			if !strings.Contains(env.Error, reason) {
+				t.Errorf("error from %s = %q, want YouTube's reason %q in it", from, env.Error, reason)
+			}
+		}
+		if got := aggregateCounter(t, s, "player_context_negative_cache_hits"); got != 1 {
+			t.Errorf("%q: player_context_negative_cache_hits = %v, want 1 (the repeat)", reason, got)
+		}
+	}
+}
+
 // getPot posts one /get_pot request for the tenant keyed "K".
 func getPot(s *Server, binding, scope string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/get_pot", strings.NewReader(`{"content_binding":"`+binding+`","scope":"`+scope+`"}`))

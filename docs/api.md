@@ -415,9 +415,11 @@ summed across tenants, plus the `browser_*` counters at the top level.
 Every error, an unknown path's 404 included, returns
 `{"error":"<message>","code":"<machine-readable-code>"}`. `video-unavailable`
 adds `details`: the playability status, or `LIVE_BROADCAST` for a broadcast on
-air. `/ping` reports health in its own body (see
-[Health checks](operations.md#health-checks)) and uses the envelope only for
-its `400` and `401`.
+air. Private and age-restricted videos share the status `LOGIN_REQUIRED`;
+YouTube's reason in `error`, in English unless `--headful`, tells them apart
+("Private video", "Sign in to confirm your age"). `/ping` reports health in its
+own body (see [Health checks](operations.md#health-checks)) and uses the
+envelope only for its `400` and `401`.
 
 A refusal the daemon expects to lift on its own also sends `Retry-After` and
 `retry_after_seconds` with the remaining wait: `player-context-failed` and

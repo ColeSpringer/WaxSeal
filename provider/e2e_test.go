@@ -31,10 +31,11 @@ import (
 
 // These manual e2e tests require Chromium and network access. Unless WAXSEAL_URL
 // names an external daemon, each test starts a fresh daemon and browser session.
-// All video IDs are freely licensed: Big Buck Bunny and Tears of Steel under
-// Creative Commons (Blender Foundation), the Art Track under CC-BY 4.0; the NASA
-// clip is U.S.-government public domain. The long videos run well past the
-// status-2 preview cap, so a capped stream shows as a truncation.
+// Every video that streams is freely licensed: Big Buck Bunny and Tears of Steel
+// under Creative Commons (Blender Foundation), the Art Track under CC-BY 4.0; the
+// NASA clip is U.S.-government public domain. YouTube refuses the age-gated one
+// before any media. The long videos run well past the status-2 preview cap, so a
+// capped stream shows as a truncation.
 const (
 	bbbVideoID      = "aqz-KE-bpKQ" // Big Buck Bunny (Blender, CC-BY), approximately 635 seconds
 	bbbURL          = "https://www.youtube.com/watch?v=" + bbbVideoID
@@ -43,6 +44,7 @@ const (
 	shortVideoID    = "1UaBgr_sq9A" // NASA: 60 Years in 60 Seconds (public domain), approximately 60 seconds
 	shortURL        = "https://www.youtube.com/watch?v=" + shortVideoID
 	artTrackVideoID = "qapK8Gx6ZTo" // Carefree (Kevin MacLeod, CC-BY 4.0), an Art Track: YouTube's generated upload of a release
+	ageGatedVideoID = "HtVdAasjOgU" // a game trailer, age-restricted for everyone signed out
 	fullLengthFloor = 8 << 20       // safely beyond a status-2 preview of a long video
 
 	clientWebContext = "WEB_CONTEXT" // info.Client when the attested player-context path is used
@@ -534,6 +536,36 @@ func TestPlayerContextUnavailableFastHTTP(t *testing.T) {
 	}
 	if pc.PlayabilityStatus != "OK" {
 		t.Errorf("good id playability_status = %q, want OK", pc.PlayabilityStatus)
+	}
+}
+
+// An age-gated video must reach WaxTap as age-restricted, which a consumer
+// refuses at once, and not as a sign-in wall, which it tries again. The daemon
+// must not take it for a bot wall it failed to recognize either.
+func TestAgeGatedVerdictHTTP(t *testing.T) {
+	base := startColdDaemon(t)
+	key := os.Getenv("WAXSEAL_KEY")
+	sidecar, err := waxtap.NewSidecarPlayerContextProvider(base, waxtap.WithSidecarAPIKey(key))
+	if err != nil {
+		t.Fatalf("NewSidecarPlayerContextProvider: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	before := readMetrics(t, base).counter(t, "unrecognized_login_refusals")
+	for _, tc := range []struct {
+		name     string
+		contexts potoken.PlayerContextProvider
+	}{
+		{"provider", provider.New(client.New(base, client.WithAPIKey(key)))},
+		{"WaxTap's sidecar", sidecar},
+	} {
+		if _, err := tc.contexts.ProvidePlayerContext(ctx, ageGatedVideoID); !errors.Is(err, waxtap.ErrAgeRestricted) {
+			t.Errorf("%s: err = %v, want it to classify as age-restricted", tc.name, err)
+		}
+	}
+	if after := readMetrics(t, base).counter(t, "unrecognized_login_refusals"); after != before {
+		t.Errorf("unrecognized_login_refusals moved from %d to %d on an age gate", before, after)
 	}
 }
 
