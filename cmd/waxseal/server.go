@@ -56,10 +56,11 @@ const (
 	reportDebounceWarn = time.Hour
 
 	// defaultShutdownTimeout bounds the drain on SIGTERM or SIGINT. A cold
-	// /player-context takes 6 to 10 s and a first session usually under 10 s,
-	// so a request past a minute is pathological. Sizing it to the 3 minute
-	// requestProcessTimeout would force a matching stop_grace_period and hang
-	// `docker compose down` that long on a wedged daemon.
+	// /player-context takes 6 to 10 s, one behind an ad up to 15 s more, and a
+	// first session usually under 10 s, so a request past a minute is one that
+	// is failing, such as an ad that outlasted its wait. Sizing it to the 3
+	// minute requestProcessTimeout would force a matching stop_grace_period and
+	// hang `docker compose down` that long on a wedged daemon.
 	defaultShutdownTimeout = 60 * time.Second
 )
 

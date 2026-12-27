@@ -97,12 +97,12 @@ func TestWatchRequestsReportsMatchingRequests(t *testing.T) {
 	}
 	writeResponse(t, respW, fmt.Sprintf(`{"id":%d,"result":{"body":%q,"base64Encoded":true}}`, id, base64.StdEncoding.EncodeToString([]byte("tiny"))))
 	done := nextRequestEvent(t, w.events)
-	if done.Kind != RequestDone || done.RequestID != "R2" || string(done.Body) != "tiny" || done.Failed {
-		t.Fatalf("second event = %+v, want R2 done with its body", done)
+	if done.Kind != RequestDone || done.RequestID != "R2" || string(done.Body) != "tiny" || done.Failed || done.Size != 120 {
+		t.Fatalf("second event = %+v, want R2 done with its body and size", done)
 	}
 
-	// A response over the limit is reported done without asking for its body,
-	// and a failed load is reported as one.
+	// A response over the limit is reported done, with its size, without asking
+	// for its body, and a failed load is reported as one.
 	writeEvent(t, respW, "S", "Network.requestWillBeSent", `{"requestId":"R3","request":{"url":"https://a.media.test/stream?id=1"}}`)
 	writeEvent(t, respW, "S", "Network.loadingFinished", `{"requestId":"R3","encodedDataLength":900000}`)
 	writeEvent(t, respW, "S", "Network.requestWillBeSent", `{"requestId":"R4","request":{"url":"https://a.media.test/stream?id=1"}}`)
@@ -111,8 +111,8 @@ func TestWatchRequestsReportsMatchingRequests(t *testing.T) {
 	if ev := nextRequestEvent(t, w.events); ev.Kind != RequestSent || ev.RequestID != "R3" || ev.PostData != nil {
 		t.Fatalf("event = %+v, want R3 sent with no body", ev)
 	}
-	if ev := nextRequestEvent(t, w.events); ev.Kind != RequestDone || ev.RequestID != "R3" || ev.Body != nil || ev.Failed {
-		t.Fatalf("event = %+v, want R3 done with no body read", ev)
+	if ev := nextRequestEvent(t, w.events); ev.Kind != RequestDone || ev.RequestID != "R3" || ev.Body != nil || ev.Failed || ev.Size != 900000 {
+		t.Fatalf("event = %+v, want R3 done with its size and no body read", ev)
 	}
 	if ev := nextRequestEvent(t, w.events); ev.Kind != RequestSent || ev.RequestID != "R4" {
 		t.Fatalf("event = %+v, want R4 sent", ev)

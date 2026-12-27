@@ -152,6 +152,14 @@ and logged as `player-context confirmed`. A video at or under the preview is
 served unconfirmed and logged as `cap-safe`, since the whole of it streams
 either way.
 
+A video that opens on an ad is confirmed from behind it: the player fetches
+the video at the seek target a few seconds before the ad can end or be
+skipped, and the daemon reads that request. Such a context usually takes 5 to
+15 seconds and is logged with `ad=true`; a confirm that meets an ad may run 40
+seconds past its budget. A video only a few seconds over the preview waits for
+the ad to end instead, and fails that attempt at once when the ad is too long
+to wait out.
+
 A context not confirmed within its budget is retried once in place, then
 refused as `player-context-failed` (502) with no relaunch and no `Retry-After`,
 counted in `status2_rejections`. One quick retry is worthwhile.
@@ -359,6 +367,9 @@ These counters are worth knowing exactly:
   every identity is refused, which a [timezone](deployment.md#set-the-timezone)
   far from the daemon's IP causes; `launch_retry_after_secs` then shows the
   wait.
+- `consecutive_player_context_failures` counts the requests in a row refused
+  a video's context or stream token, a video's own verdict aside, 0 once one
+  is served. `/ping` carries it too.
 - `unrecognized_login_refusals` counts `LOGIN_REQUIRED` refusals without video
   details that name neither the bot check nor a private video, while the
   language list is pinned (so never under `--headful`). A rising count suggests

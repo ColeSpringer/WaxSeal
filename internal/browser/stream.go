@@ -16,6 +16,11 @@ import (
 // treated as no token at all, so the page's own requests are the one place a
 // working token and YouTube's verdict on the session can be read. streamWatch
 // reads both.
+//
+// The requests also say what the video's element cannot while an ad plays in
+// it: the player goes on fetching the video's media behind the ad, so a
+// request's position and whether media answered it show how far into the
+// video YouTube serves the playback.
 
 const (
 	// streamURLMarker names the player's stream requests among the page's.
@@ -31,6 +36,11 @@ const (
 	// streamTokenWait is how long PlayerContext waits for the watch to deliver
 	// the token of a request the page has already been answered on.
 	streamTokenWait = 2 * time.Second
+	// streamMediaMin is the size from which a response is taken to carry
+	// media. One with a status and no media is a few hundred bytes, and the
+	// formats' init segments alone add about 2 KiB; one with media is hundreds
+	// of kilobytes.
+	streamMediaMin = 32 << 10
 )
 
 // Stream protection statuses (UMP part 58).
@@ -43,6 +53,8 @@ const (
 // SABR wire numbers the watch reads. They are googlevideo's, and the same ones
 // a consumer writes when it streams.
 const (
+	sabrClientAbrState  = 1  // VideoPlaybackAbrRequest.client_abr_state
+	sabrPlayerTimeMs    = 28 // ClientAbrState.player_time_ms
 	sabrStreamerContext = 19 // VideoPlaybackAbrRequest.streamer_context
 	sabrPOToken         = 2  // StreamerContext.po_token
 	umpProtectionStatus = 58 // UMP part: StreamProtectionStatus
@@ -62,11 +74,18 @@ type streamState struct {
 	refused bool
 	// coldStart says the latest request carried no attested token.
 	coldStart bool
+	// servedMs is the furthest position in the video, in milliseconds, of a
+	// request that carried an attested token and was answered with media. A
+	// capped playback has media to 60 s and a status of about 145 bytes for
+	// any request past it, so a position past the preview is served only on
+	// an uncapped one.
+	servedMs int64
 }
 
 type streamRequest struct {
 	stream   string
 	attested bool
+	playerMs int64
 }
 
 // streamWatch follows the page's own stream requests. It is safe for
@@ -114,7 +133,7 @@ func (w *streamWatch) observe(ev cdp.RequestEvent) {
 		if len(w.requests) >= streamRequestsKept {
 			clear(w.requests) // responses this old are not being waited on
 		}
-		w.requests[ev.RequestID] = streamRequest{stream: id, attested: attested}
+		w.requests[ev.RequestID] = streamRequest{stream: id, attested: attested, playerMs: sabrRequestPlayerMs(ev.PostData)}
 	case cdp.RequestDone:
 		req, ok := w.requests[ev.RequestID]
 		if !ok {
@@ -124,6 +143,11 @@ func (w *streamWatch) observe(ev cdp.RequestEvent) {
 		st := w.streams[req.stream]
 		if st == nil {
 			return
+		}
+		// A cold-start token is served media too, inside the preview, so only
+		// an attested request's says where the playback is served.
+		if req.attested && !ev.Failed && ev.Size >= streamMediaMin {
+			st.servedMs = max(st.servedMs, req.playerMs)
 		}
 		switch status, _ := protectionStatus(ev.Body); status {
 		case protectionRequired:
@@ -158,7 +182,8 @@ func (w *streamWatch) streamLocked(id string) *streamState {
 
 // state merges what is known about the playbacks behind urls, which are one
 // playback's stream URLs: the player can move to a new one mid-playback. The
-// first URL with a token supplies it. A nil watch knows nothing.
+// first URL with a token supplies it, and the furthest position served under
+// any of them stands. A nil watch knows nothing.
 func (w *streamWatch) state(urls ...string) streamState {
 	if w == nil {
 		return streamState{}
@@ -176,6 +201,7 @@ func (w *streamWatch) state(urls ...string) streamState {
 			out.token = st.token
 		}
 		out.refused = out.refused || st.refused
+		out.servedMs = max(out.servedMs, st.servedMs)
 		// The newest URL's request is the playback's latest.
 		if !seen {
 			out.coldStart = st.coldStart
@@ -235,6 +261,17 @@ func sabrRequestToken(body []byte) []byte {
 		return nil
 	}
 	return token
+}
+
+// sabrRequestPlayerMs returns the playback position a stream request was made
+// at, in milliseconds, or 0 when the body states none.
+func sabrRequestPlayerMs(body []byte) int64 {
+	state, ok := protoBytes(body, sabrClientAbrState)
+	if !ok {
+		return 0
+	}
+	ms, _ := protoVarint(state, sabrPlayerTimeMs)
+	return int64(ms)
 }
 
 // attestedToken reports whether token came from an attested minter. Such a

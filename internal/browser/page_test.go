@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -314,6 +315,7 @@ func fastTiming() timing {
 		hardTimeout:        2 * time.Second,
 		gcDelay:            20 * time.Millisecond,
 		tokenWait:          30 * time.Millisecond,
+		adWait:             300 * time.Millisecond,
 	}
 }
 
@@ -342,6 +344,14 @@ func sabrRequest(token []byte) []byte {
 	return append([]byte{0x9a, 0x01, byte(len(ctx))}, ctx...) // streamer_context (19)
 }
 
+// sabrRequestAt is sabrRequest for a request made with the playhead at
+// playerMs: it leads with a ClientAbrState carrying that position.
+func sabrRequestAt(token []byte, playerMs uint64) []byte {
+	state := binary.AppendUvarint([]byte{0xe0, 0x01}, playerMs) // ClientAbrState.player_time_ms (28)
+	body := append([]byte{0x0a, byte(len(state))}, state...)    // client_abr_state (1)
+	return append(body, sabrRequest(token)...)
+}
+
 // protectionResponse builds a media-less stream response carrying status.
 func protectionResponse(status byte) []byte {
 	return []byte{58, 2, 0x08, status} // UMP part 58: StreamProtectionStatus{status}
@@ -356,6 +366,14 @@ func sawStreamRequest(s *Session, videoID string, token []byte, status byte) {
 	if status != 0 {
 		s.streams.observe(cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: id, Body: protectionResponse(status)})
 	}
+}
+
+// sawMediaServed tells s's watch the player asked for videoID's media at
+// playerMs with an attested token, and that YouTube answered with media.
+func sawMediaServed(s *Session, videoID string, playerMs uint64) {
+	id := fmt.Sprintf("media-%s-%d", videoID, playerMs)
+	s.streams.observe(cdp.RequestEvent{Kind: cdp.RequestSent, RequestID: id, URL: streamURL(videoID), PostData: sabrRequestAt(testToken, playerMs)})
+	s.streams.observe(cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: id, Size: 2 << 20})
 }
 
 // establishedPayload is what the extract snippet returns once the video has
@@ -400,6 +418,27 @@ func bufferedPayload(current, bufferedEnd float64, coversTarget bool) map[string
 		"current": current, "buffered_end": bufferedEnd, "covers_target": coversTarget,
 		"state": 1, "player_error": 0, "abr_url": "https://r1.googlevideo.com/videoplayback?id=vid",
 	}
+}
+
+// adPayload is one playerBufferedJS sample taken while an ad plays ahead of
+// the video: the player holds the video unstarted at the seek target, and the
+// element's playhead and buffer are the ad's.
+func adPayload(adTime float64) map[string]any {
+	return map[string]any{
+		"current": 100, "buffered_end": 15, "covers_target": false,
+		"state": -1, "player_error": 0, "abr_url": streamURL("vid"),
+		"ad": true, "ad_time": adTime, "ad_duration": 15,
+	}
+}
+
+// adSamples scripts n samples of an ad that is playing, a poll apart.
+func adSamples(t *testing.T, n int) []fakeStep {
+	t.Helper()
+	steps := make([]fakeStep, n)
+	for i := range steps {
+		steps[i] = jsStringified(t, adPayload(float64(i)*0.3))
+	}
+	return steps
 }
 
 // A single transient CDP error in the ready probe must not fail establishment;
@@ -788,7 +827,7 @@ func TestConfirmPastCapConfirmsPastTarget(t *testing.T) {
 	})
 	s := newFakeSession(page)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.Current > 102 && b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -812,7 +851,7 @@ func TestConfirmPastCapStallIsUnconfirmed(t *testing.T) {
 	})
 	s := newFakeSession(page)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -841,7 +880,7 @@ func TestConfirmPastCapStopsOnARefusedAttestation(t *testing.T) {
 	sawStreamRequest(s, "vid", testToken, protectionRequired)
 
 	start := time.Now()
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -871,7 +910,7 @@ func TestConfirmPastCapReadsARefusalOnTheCurrentStreamURL(t *testing.T) {
 	s.timing.confirmBudget = time.Minute
 	sawStreamRequest(s, "moved", testToken, protectionRequired)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -895,7 +934,7 @@ func TestConfirmPastCapWaitsOutAColdStartRefusal(t *testing.T) {
 	s := newFakeSession(page)
 	sawStreamRequest(s, "vid", coldStartToken, protectionRequired)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -914,13 +953,295 @@ func TestConfirmPastCapStallNamesAColdStartToken(t *testing.T) {
 	s := newFakeSession(page)
 	sawStreamRequest(s, "vid", coldStartToken, protectionRequired)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
 		func(b bufferedSample) bool { return b.CoversTarget })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
 	}
 	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "cold-start token") {
 		t.Fatalf("outcome = %q, reason = %q, want a stall that names the cold-start token", probe.Outcome, probe.Reason)
+	}
+}
+
+// An ad ahead of the video plays in the video's own element, so nothing that
+// element buffers is the video's. The video's own stream answers for it: media
+// served for a request at the target, under the page's attested token, is what
+// the buffer would have shown.
+func TestConfirmPastCapReadsTheVideosStreamUnderAnAd(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsStringified(t, adPayload(3))}})
+	s := newFakeSession(page)
+	s.timing.stallWindow = time.Minute // a stall verdict would fail the test by timing out
+	s.timing.confirmBudget = time.Minute
+	sawMediaServed(s, "vid", 100_000)
+
+	start := time.Now()
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeFullLength || !probe.FullLength {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeFullLength)
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("the confirm took %v, want the first poll", waited)
+	}
+	if !probe.AdSeen || !probe.StreamConfirmed || !strings.Contains(probe.Reason, "an ad") {
+		t.Errorf("probe = %+v, want the ad recorded and named, and the stream as what confirmed", probe)
+	}
+}
+
+// Media served short of the target says nothing about the cap, ad or no ad.
+func TestConfirmPastCapUnderAnAdNeedsMediaAtTheTarget(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsStringified(t, adPayload(3))}})
+	s := newFakeSession(page)
+	sawMediaServed(s, "vid", 20_000)
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeTargetNotBuffered)
+	}
+}
+
+// A long ad buffers past the position the video was sought to. That is the
+// ad's media, and reading it as the video's would pass a capped stream.
+func TestConfirmPastCapIgnoresAnAdsOwnBuffer(t *testing.T) {
+	sample := adPayload(3)
+	sample["buffered_end"], sample["covers_target"] = 140, true
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsStringified(t, sample)}})
+	s := newFakeSession(page)
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered {
+		t.Fatalf("outcome = %q (%s), want %q", probe.Outcome, probe.Reason, OutcomeTargetNotBuffered)
+	}
+	if probe.BufferedEnd != 0 {
+		t.Errorf("buffered end = %v, want none of the ad's media counted", probe.BufferedEnd)
+	}
+}
+
+// An ad that is playing is neither a stall nor the confirm's time to lose: the
+// video buffers at the target once the ad ends, and is confirmed then, whether
+// or not the stream could have answered sooner.
+func TestConfirmPastCapWaitsOutAnAd(t *testing.T) {
+	for _, streamAnswers := range []bool{true, false} {
+		steps := adSamples(t, 100) // 200 ms of ad at the fake's poll, past the stall window and the budget
+		steps = append(steps, jsStringified(t, bufferedPayload(100, 120, true)))
+		page := newFakePage(map[string][]fakeStep{playerBufferedJS: steps})
+		s := newFakeSession(page)
+		s.timing.adWait = time.Minute
+
+		start := time.Now()
+		probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), streamAnswers,
+			func(b bufferedSample) bool { return b.CoversTarget })
+		if err != nil {
+			t.Fatalf("confirmPastCap: %v", err)
+		}
+		if probe.Outcome != OutcomeFullLength {
+			t.Fatalf("stream answers %v: outcome = %q (%s), want %q", streamAnswers, probe.Outcome, probe.Reason, OutcomeFullLength)
+		}
+		if waited := time.Since(start); waited < s.timing.confirmBudget {
+			t.Errorf("confirmed after %v, before the %v the ad was scripted to outlast", waited, s.timing.confirmBudget)
+		}
+		if !probe.AdSeen || probe.StreamConfirmed || probe.BufferedEnd != 120 {
+			t.Errorf("probe = %+v, want the ad recorded and the video's own buffer as what confirmed", probe)
+		}
+	}
+}
+
+// A caller the stream cannot answer for has only the ad's end to wait for, so
+// an ad too long to end inside the wait ends the confirm at once: the retry's
+// fresh load usually draws no ad, and has the caller's time to do it in.
+func TestConfirmPastCapDoesNotWaitForAnAdThatCannotEndInTime(t *testing.T) {
+	long := adSamples(t, 2000)
+	for i := range long {
+		sample := adPayload(float64(i) * 0.3)
+		sample["ad_duration"] = 75
+		long[i] = jsStringified(t, sample)
+	}
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: long})
+	s := newFakeSession(page)
+	s.timing.adWait = 30 * time.Second
+	s.timing.stallWindow = time.Minute
+	sawMediaServed(s, "vid", 100_000) // the stream's word is not this caller's to take
+
+	start := time.Now()
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), false,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "an ad") {
+		t.Fatalf("outcome = %q, reason = %q, want it unconfirmed with the ad named", probe.Outcome, probe.Reason)
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("gave up after %v, want the first sample of an ad that cannot end inside the %v wait", waited, s.timing.adWait)
+	}
+	if err := confirmError(probe); !errors.Is(err, ErrStatus2Unconfirmed) {
+		t.Errorf("confirmError = %v, want ErrStatus2Unconfirmed, which is retried in place", err)
+	}
+}
+
+// A browser that is gone answers nothing more, so the confirm ends at once
+// and as a page that could not run it, which the minter replaces, where
+// retrying to the deadline would hold the request for the whole ad wait.
+func TestConfirmPastCapStopsOnADeadBrowser(t *testing.T) {
+	steps := []fakeStep{jsStringified(t, adPayload(1)), jsErr(fmt.Errorf("eval: %w", cdp.ErrConnClosed))}
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: steps})
+	s := newFakeSession(page)
+	s.timing.confirmBudget = time.Minute
+	s.timing.stallWindow = time.Minute
+
+	start := time.Now()
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeConfirmUnavailable || !strings.Contains(probe.Reason, "connection closed") {
+		t.Fatalf("outcome = %q, reason = %q, want %q naming the closed connection", probe.Outcome, probe.Reason, OutcomeConfirmUnavailable)
+	}
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("gave up after %v, want the first failed sample", waited)
+	}
+	if err := confirmError(probe); errors.Is(err, ErrStatus2Unconfirmed) {
+		t.Error("confirmError classified a dead browser as a status-2 timing failure")
+	}
+}
+
+// A page whose renderer died fails every sample at once without closing the
+// connection. Three in a row end the confirm, as they end establish; one is
+// ridden out.
+func TestConfirmPastCapStopsAfterThreeFailedSamplesInARow(t *testing.T) {
+	gone := errors.New("cdp rpc error -32001: Session with given id not found.")
+	t.Run("three in a row", func(t *testing.T) {
+		page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsErr(gone)}})
+		s := newFakeSession(page)
+		s.timing.confirmBudget = time.Minute
+
+		start := time.Now()
+		probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+			func(b bufferedSample) bool { return b.CoversTarget })
+		if err != nil {
+			t.Fatalf("confirmPastCap: %v", err)
+		}
+		if probe.Outcome != OutcomeConfirmUnavailable || !strings.Contains(probe.Reason, gone.Error()) {
+			t.Fatalf("outcome = %q, reason = %q, want %q carrying the page's error", probe.Outcome, probe.Reason, OutcomeConfirmUnavailable)
+		}
+		if waited := time.Since(start); waited > 5*time.Second {
+			t.Errorf("gave up after %v, want three polls", waited)
+		}
+		if got := page.evalCount(playerBufferedJS); got != 3 {
+			t.Errorf("sampled %d times, want 3", got)
+		}
+	})
+	t.Run("one is ridden out", func(t *testing.T) {
+		page := newFakePage(map[string][]fakeStep{playerBufferedJS: {
+			jsErr(gone), jsErr(gone),
+			jsStringified(t, bufferedPayload(50, 80, false)),
+			jsErr(gone), jsErr(gone),
+			jsStringified(t, bufferedPayload(100, 120, true)),
+		}})
+		s := newFakeSession(page)
+
+		probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+			func(b bufferedSample) bool { return b.CoversTarget })
+		if err != nil {
+			t.Fatalf("confirmPastCap: %v", err)
+		}
+		if probe.Outcome != OutcomeFullLength {
+			t.Fatalf("outcome = %q (%s), want %q: a success resets the count", probe.Outcome, probe.Reason, OutcomeFullLength)
+		}
+	})
+}
+
+// An ad that does not play will never end, so it stalls like anything else,
+// and the reason says what was in the way.
+func TestConfirmPastCapAStuckAdStalls(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: {jsStringified(t, adPayload(3))}})
+	s := newFakeSession(page)
+	s.timing.adWait = 10 * time.Second
+
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "stalled") || !strings.Contains(probe.Reason, "an ad") {
+		t.Fatalf("outcome = %q, reason = %q, want a stall that names the ad", probe.Outcome, probe.Reason)
+	}
+}
+
+// The wait for an ad is bounded: one that outlasts it leaves the context
+// unconfirmed, with the ad named.
+func TestConfirmPastCapAnAdOutlastingTheWaitIsUnconfirmed(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: adSamples(t, 2000)})
+	s := newFakeSession(page)
+	s.timing.adWait = 60 * time.Millisecond
+
+	start := time.Now()
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap: %v", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "budget expired") || !strings.Contains(probe.Reason, "an ad") {
+		t.Fatalf("outcome = %q, reason = %q, want a spent budget that names the ad", probe.Outcome, probe.Reason)
+	}
+	if waited, want := time.Since(start), s.timing.confirmBudget+s.timing.adWait; waited < want {
+		t.Errorf("gave up after %v, want the budget and the ad wait, %v", waited, want)
+	}
+	if err := confirmError(probe); !errors.Is(err, ErrStatus2Unconfirmed) {
+		t.Errorf("confirmError = %v, want ErrStatus2Unconfirmed", err)
+	}
+}
+
+// The ad wait never plans past the caller's own deadline, such as the proof's
+// hard cap: the confirm ends inside it with the ad named, where running into
+// it would report a bare cancellation.
+func TestConfirmPastCapAdWaitStaysInsideTheCallersDeadline(t *testing.T) {
+	page := newFakePage(map[string][]fakeStep{playerBufferedJS: adSamples(t, 2000)})
+	s := newFakeSession(page)
+	s.timing.adWait = time.Minute
+	s.timing.poll = 50 * time.Millisecond // the confirm stops two polls short, room enough for a loaded runner
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	probe, err := s.confirmPastCap(ctx, page, 100, fullLengthTolSecs, streamURL("vid"), time.Now().Add(s.timing.confirmBudget), true,
+		func(b bufferedSample) bool { return b.CoversTarget })
+	if err != nil {
+		t.Fatalf("confirmPastCap = %v, want the confirm's own verdict before the caller's deadline", err)
+	}
+	if probe.Outcome != OutcomeTargetNotBuffered || !strings.Contains(probe.Reason, "an ad") {
+		t.Fatalf("outcome = %q, reason = %q, want a spent budget that names the ad", probe.Outcome, probe.Reason)
+	}
+}
+
+// The session proof reads the stream under an ad too, since its landing video
+// can open on one.
+func TestProveFullLengthReadsTheStreamUnderAnAd(t *testing.T) {
+	page := newFakePageFor("vid", map[string][]fakeStep{
+		playerContextExtractJS: {jsStringified(t, establishedPayload("vid", 213))},
+		playerBufferedJS:       {jsStringified(t, adPayload(3))},
+	})
+	s := newFakeSession(page)
+	s.timing.stallWindow = time.Minute
+	sawMediaServed(s, "vid", 100_000)
+
+	probe, err := s.VerifyFullLength(context.Background(), "vid")
+	if err != nil {
+		t.Fatalf("VerifyFullLength: %v", err)
+	}
+	if probe.Outcome != OutcomeFullLength || !probe.AdSeen {
+		t.Fatalf("probe = %+v, want a full-length proof read from under the ad", probe)
 	}
 }
 
@@ -959,7 +1280,7 @@ func TestConfirmPastCapSeekFailureIsUnavailable(t *testing.T) {
 	page := newFakePage(map[string][]fakeStep{playerSeekJS: {jsBool(false)}})
 	s := newFakeSession(page)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(s.timing.confirmBudget), false,
 		func(bufferedSample) bool { return true })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -982,7 +1303,7 @@ func TestConfirmPastCapSeekBudgetExpiryIsUnavailable(t *testing.T) {
 	page := newFakePage(map[string][]fakeStep{playerSeekJS: {jsBlock()}})
 	s := newFakeSession(page)
 
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(20*time.Millisecond),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(20*time.Millisecond), false,
 		func(bufferedSample) bool { return true })
 	if err != nil {
 		t.Fatalf("confirmPastCap returned an error for a budget expiry: %v", err)
@@ -1006,7 +1327,7 @@ func TestConfirmPastCapSeekErrorSurvivesAnExpiredBudget(t *testing.T) {
 
 	// A deadline already in the past, so dctx is done before the seek is scripted
 	// to fail. The fake answers with the scripted error rather than the context's.
-	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(-time.Second),
+	probe, err := s.confirmPastCap(context.Background(), page, 100, fullLengthTolSecs, "established", time.Now().Add(-time.Second), false,
 		func(bufferedSample) bool { return true })
 	if err != nil {
 		t.Fatalf("confirmPastCap: %v", err)
@@ -1027,7 +1348,7 @@ func TestConfirmPastCapCallerCancellationIsCanceled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	probe, err := s.confirmPastCap(ctx, page, 100, fullLengthTolSecs, "established", time.Now().Add(time.Second),
+	probe, err := s.confirmPastCap(ctx, page, 100, fullLengthTolSecs, "established", time.Now().Add(time.Second), false,
 		func(bufferedSample) bool { return true })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
@@ -1595,6 +1916,44 @@ func TestSessionPlayerContextFindsTheTokenUnderTheEstablishedURL(t *testing.T) {
 	}
 	if want := base64.URLEncoding.EncodeToString(testToken); pc.POToken != want {
 		t.Errorf("po_token = %q, want %q", pc.POToken, want)
+	}
+}
+
+// A video that opens on an ad is served from under it: the context is the
+// video's, with the token its own stream requests carried.
+func TestSessionPlayerContextServesAVideoThatOpensOnAnAd(t *testing.T) {
+	page := newFakePageFor("vid", map[string][]fakeStep{
+		playerContextExtractJS: {jsStringified(t, establishedPayload("vid", 213))},
+		playerBufferedJS:       {jsStringified(t, adPayload(3))},
+	})
+	s := newFakeSession(page)
+	s.establishedStreaming = true
+	s.timing.stallWindow = time.Minute
+	sawMediaServed(s, "vid", 100_000)
+
+	pc, err := s.PlayerContext(context.Background(), "vid")
+	if err != nil {
+		t.Fatalf("PlayerContext: %v", err)
+	}
+	if want := base64.URLEncoding.EncodeToString(testToken); pc.POToken != want || pc.LengthSeconds != 213 {
+		t.Errorf("context = %+v, want the video's own, with the player's token %q", pc, want)
+	}
+}
+
+// A video just over the cap proves itself by buffering to its true end, which
+// the position of a request cannot show. Under an ad it stays unconfirmed
+// rather than pass on media served at the cap.
+func TestSessionPlayerContextResidualBandWaitsForTheElement(t *testing.T) {
+	page := newFakePageFor("vid", map[string][]fakeStep{
+		playerContextExtractJS: {jsStringified(t, establishedPayload("vid", 72))},
+		playerBufferedJS:       {jsStringified(t, adPayload(3))},
+	})
+	s := newFakeSession(page)
+	s.establishedStreaming = true
+	sawMediaServed(s, "vid", previewCapSecs*1000)
+
+	if _, err := s.PlayerContext(context.Background(), "vid"); !errors.Is(err, ErrStatus2Unconfirmed) {
+		t.Fatalf("PlayerContext = %v, want ErrStatus2Unconfirmed", err)
 	}
 }
 

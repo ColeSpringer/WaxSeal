@@ -117,6 +117,16 @@ type Minter struct {
 	refusedAt     time.Time
 	refusedCause  error
 
+	// contextFailStreak counts the requests in a row that needed a video's
+	// context and were refused one for a reason that is not the video's own
+	// (see gradeContext). It outlives the session, like refusedStreak, and
+	// only a served context clears it. Guarded by mu.
+	contextFailStreak int
+	// contextAttemptFailed says an attempt of the context request holding the
+	// page failed while its caller was still there (see countContextFailure).
+	// Guarded by mintMu.
+	contextAttemptFailed bool
+
 	// What the idle timeout measures (see holdPage, closeIdle), guarded by mu.
 	// lastUsedAt is when a request that took the browser last released the
 	// page, or the session was published. pageUsers counts the requests holding
@@ -1763,6 +1773,41 @@ func (m *Minter) knownUnplayable(videoID string) error {
 // playerContextHeld is PlayerContext past the negative cache. The caller holds
 // the page.
 func (m *Minter) playerContextHeld(ctx context.Context, videoID string) (browser.PlayerContext, uint64, error) {
+	m.contextAttemptFailed = false
+	pc, gen, err := m.playerContextLadder(ctx, videoID)
+	m.gradeContext(ctx, err, m.contextAttemptFailed)
+	return pc, gen, err
+}
+
+// gradeContext keeps the run of requests refused a context (see
+// contextFailStreak). A video's own verdict says nothing of the session, and
+// neither does a caller who left, unless an attempt had already failed on its
+// own (attemptFailed): a refusal slow enough to outlast its caller still
+// counts. The rest neither add to the run nor end it.
+func (m *Minter) gradeContext(ctx context.Context, err error, attemptFailed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case err == nil:
+		m.contextFailStreak = 0
+	case errors.Is(err, browser.ErrUnplayable):
+	case ctx.Err() != nil && !attemptFailed:
+	default:
+		m.contextFailStreak++
+	}
+}
+
+// countContextFailure counts one failed attempt at a context whose caller is
+// still there, and marks the request refused on its own for gradeContext. The
+// caller holds the page.
+func (m *Minter) countContextFailure() {
+	m.metrics.PlayerContextFailures.Add(1)
+	m.contextAttemptFailed = true
+}
+
+// playerContextLadder serves videoID's context from the live session, with the
+// retries and replacements a failure earns.
+func (m *Minter) playerContextLadder(ctx context.Context, videoID string) (browser.PlayerContext, uint64, error) {
 	sess, gen, err := m.refreshStreamingSession(ctx)
 	if err != nil {
 		return browser.PlayerContext{}, 0, err
@@ -1851,7 +1896,7 @@ func (m *Minter) playerContextHeld(ctx context.Context, videoID string) (browser
 // window whose relaunch is spent refuses with the cool-down instead. The video
 // is never negative-cached; nothing is wrong with it.
 func (m *Minter) playerContextBotChecked(ctx context.Context, videoID string, gen uint64, err error) (browser.PlayerContext, uint64, error) {
-	m.metrics.PlayerContextFailures.Add(1)
+	m.countContextFailure()
 	if !m.recordBotCheck(gen, err, true) {
 		m.log.Warn("minter: refusing player-context; hit a bot check with no relaunch to spend",
 			"gen", gen, "video_id", videoID, "err", err)
@@ -1896,7 +1941,7 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 		if ctx.Err() != nil {
 			return browser.PlayerContext{}, gen, ctx.Err()
 		}
-		m.metrics.PlayerContextFailures.Add(1)
+		m.countContextFailure()
 		if errors.Is(err, browser.ErrUnplayable) {
 			m.recordUnplayable(videoID, err)
 			return browser.PlayerContext{}, gen, err
@@ -1927,7 +1972,7 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 // stands: reroll retires the session before it answers the context.
 func (m *Minter) playerContextRefused(ctx context.Context, videoID string, gen uint64, err error) (browser.PlayerContext, uint64, error) {
 	if ctx.Err() == nil {
-		m.metrics.PlayerContextFailures.Add(1)
+		m.countContextFailure()
 	}
 	sess, gen, err := m.reroll(ctx, gen, "player-context", err)
 	if err != nil {
@@ -1962,10 +2007,11 @@ func contentToken(token, videoID string) browser.MintResult {
 // playerContextDied reports whether the ladder should hand this attempt the
 // replacement session. A departed caller is not owed one, and neither is a
 // status-2 confirmation failure on a live session: that is timing, refused
-// without a relaunch. The live qualifier matters because a browser that dies
-// mid-confirm also surfaces as ErrStatus2Unconfirmed (the confirm loop retries
-// eval errors until its budget runs out); once the session is gone, sessionDied
-// decides, so a crash is served from the replacement.
+// without a relaunch. The live qualifier matters because a page that dies
+// mid-confirm can also surface as ErrStatus2Unconfirmed (a sample in flight
+// when its renderer dies hangs until the confirm's budget runs out); once the
+// session is gone, sessionDied decides, so a crash is served from the
+// replacement.
 func (m *Minter) playerContextDied(ctx context.Context, sess minterSession, gen uint64, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -1985,7 +2031,7 @@ func (m *Minter) playerContextStop(ctx context.Context, videoID string, err erro
 	if ctx.Err() != nil {
 		return true
 	}
-	m.metrics.PlayerContextFailures.Add(1)
+	m.countContextFailure()
 	if errors.Is(err, browser.ErrUnplayable) {
 		m.recordUnplayable(videoID, err)
 		return true
@@ -2258,6 +2304,11 @@ type HealthSnapshot struct {
 	// one last proved (see refusedStreak). It is set whatever the probe found,
 	// since a session launched after them has not held until it proves.
 	ConsecutiveAttestationRefusals int
+	// ConsecutivePlayerContextFailures counts the requests in a row refused a
+	// video's context since one was last served (see contextFailStreak). It is
+	// set whatever the probe found, since a session can answer the probe and
+	// still serve no video.
+	ConsecutivePlayerContextFailures int
 }
 
 // failHealth is the return value for a non-live Health outcome. It carries the
@@ -2266,7 +2317,11 @@ type HealthSnapshot struct {
 func (m *Minter) failHealth(gen uint64, err error) (HealthSnapshot, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return HealthSnapshot{Generation: gen, ConsecutiveAttestationRefusals: m.refusedStreak}, false, err
+	return HealthSnapshot{
+		Generation:                       gen,
+		ConsecutiveAttestationRefusals:   m.refusedStreak,
+		ConsecutivePlayerContextFailures: m.contextFailStreak,
+	}, false, err
 }
 
 // noSession is Health's answer when no session is live. A tenant whose last
@@ -2280,10 +2335,11 @@ func (m *Minter) failHealth(gen uint64, err error) (HealthSnapshot, bool, error)
 func (m *Minter) noSession() (HealthSnapshot, bool, error) {
 	m.mu.Lock()
 	snap := HealthSnapshot{
-		Generation:                     m.gen,
-		ConsecutiveLaunchFailures:      m.launchFailStreak,
-		LaunchRetryAfterSecs:           ceilSeconds(m.launchWaitLocked(time.Now())),
-		ConsecutiveAttestationRefusals: m.refusedStreak,
+		Generation:                       m.gen,
+		ConsecutiveLaunchFailures:        m.launchFailStreak,
+		LaunchRetryAfterSecs:             ceilSeconds(m.launchWaitLocked(time.Now())),
+		ConsecutiveAttestationRefusals:   m.refusedStreak,
+		ConsecutivePlayerContextFailures: m.contextFailStreak,
 	}
 	cause, refused := m.launchFailCause, m.refusedCause
 	m.mu.Unlock()
@@ -2431,6 +2487,7 @@ func (m *Minter) healthSnapshot(sess minterSession, gen uint64) HealthSnapshot {
 	m.mu.Lock()
 	snap.StreamingSuspect = m.reportSuspectGen == gen && m.reportSuspectGen != 0
 	snap.ConsecutiveAttestationRefusals = m.refusedStreak
+	snap.ConsecutivePlayerContextFailures = m.contextFailStreak
 	m.mu.Unlock()
 	return snap
 }
@@ -2626,7 +2683,7 @@ func (m *Minter) MetricsSnapshot() map[string]any {
 		}
 	}
 	cacheN := m.servableCacheEntriesLocked(time.Now())
-	launchFailures, refusedRun := m.launchFailStreak, m.refusedStreak
+	launchFailures, refusedRun, contextFailRun := m.launchFailStreak, m.refusedStreak, m.contextFailStreak
 	var launchRetrySecs any // nil encodes as JSON null: no cool-down is open
 	if secs := ceilSeconds(m.launchWaitLocked(time.Now())); secs > 0 {
 		launchRetrySecs = secs
@@ -2652,14 +2709,15 @@ func (m *Minter) MetricsSnapshot() map[string]any {
 		"session_age_secs": ageSecs,
 		"cache_entries":    cacheN,
 		// Keep these detail fields present in every state (see the doc comment).
-		"browser_proof_established":        established,
-		"streaming_suspect":                suspect,
-		"streaming_suspect_video":          suspectVideo,
-		"last_browser_proof_outcome":       proofOutcome,
-		"last_browser_proof_age_secs":      proofAge,
-		"consecutive_launch_failures":      launchFailures,
-		"launch_retry_after_secs":          launchRetrySecs,
-		"consecutive_attestation_refusals": refusedRun,
+		"browser_proof_established":           established,
+		"streaming_suspect":                   suspect,
+		"streaming_suspect_video":             suspectVideo,
+		"last_browser_proof_outcome":          proofOutcome,
+		"last_browser_proof_age_secs":         proofAge,
+		"consecutive_launch_failures":         launchFailures,
+		"launch_retry_after_secs":             launchRetrySecs,
+		"consecutive_attestation_refusals":    refusedRun,
+		"consecutive_player_context_failures": contextFailRun,
 	}
 	for name, v := range m.counterValues() {
 		out[name] = v

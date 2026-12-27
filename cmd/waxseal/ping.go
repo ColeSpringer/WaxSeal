@@ -130,10 +130,13 @@ func runPing(cmd *cobra.Command, p *pingOpts) error {
 		// LaunchFailures is nonzero when the tenant has no session because its
 		// last launches failed, and Error then says on what. Refusals counts the
 		// sessions YouTube refused since one last proved, so it stays nonzero
-		// beside a session launched since.
-		LaunchFailures int    `json:"consecutive_launch_failures"`
-		Refusals       int    `json:"consecutive_attestation_refusals"`
-		Error          string `json:"error"`
+		// beside a session launched since. ContextFailures counts the requests
+		// refused a video in a row, which a session that answers the probe can
+		// still do.
+		LaunchFailures  int    `json:"consecutive_launch_failures"`
+		Refusals        int    `json:"consecutive_attestation_refusals"`
+		ContextFailures int    `json:"consecutive_player_context_failures"`
+		Error           string `json:"error"`
 	}
 	// An unreadable body is not health, whatever the status line says. Naming
 	// it apart from ok=false tells an operator they are probing something that
@@ -161,13 +164,17 @@ func runPing(cmd *cobra.Command, p *pingOpts) error {
 		healthy = body.OK || server.BenignPingReason(body.Reason)
 	}
 	// An idle daemon also answers no-session, so the counts say this one is
-	// refused, by a failed launch or by YouTube.
+	// refused, by a failed launch or by YouTube. A session that answers can
+	// still be refusing every video, which only its count shows.
 	var counts []string
 	if body.LaunchFailures > 0 {
 		counts = append(counts, fmt.Sprintf("consecutive_launch_failures=%d", body.LaunchFailures))
 	}
 	if body.Refusals > 0 {
 		counts = append(counts, fmt.Sprintf("consecutive_attestation_refusals=%d", body.Refusals))
+	}
+	if body.ContextFailures > 0 {
+		counts = append(counts, fmt.Sprintf("consecutive_player_context_failures=%d", body.ContextFailures))
 	}
 	if resp.StatusCode != http.StatusOK || !healthy {
 		// reason distinguishes the benign windows (no-session, busy) from a real

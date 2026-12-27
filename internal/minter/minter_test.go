@@ -789,6 +789,106 @@ func TestMinterPlayerContextStatus2OneRetryNoRelaunch(t *testing.T) {
 	}
 }
 
+// A session that refuses one video after another says so: the run counts the
+// requests refused a context for a reason that is not the video's own, a
+// video's own verdict and a caller who left leave it alone, and a served
+// context ends it.
+func TestMinterCountsContextsRefusedInARow(t *testing.T) {
+	const refuse, unplayable, serve = 0, 1, 2
+	var mode atomic.Int32
+	m, _, _, _ := newTestMinterFull(
+		func(string) (browser.MintResult, error) { return browser.MintResult{Lifetime: 3600}, nil },
+		func(string) (browser.PlayerContext, error) {
+			switch mode.Load() {
+			case refuse:
+				return browser.PlayerContext{}, fmt.Errorf("%w: budget expired", browser.ErrStatus2Unconfirmed)
+			case unplayable:
+				return browser.PlayerContext{}, &browser.UnplayableError{Status: "LOGIN_REQUIRED", Detail: "Private video"}
+			}
+			return browser.PlayerContext{PlayabilityStatus: "OK", ServerAbrStreamingURL: "https://r/ok", VisitorData: "vd", POToken: "tok"}, nil
+		},
+	)
+	ctx := context.Background()
+	if err := m.Warm(ctx); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	run := func() int {
+		t.Helper()
+		snap, live, err := m.Health(ctx)
+		if err != nil || !live {
+			t.Fatalf("Health = live %v, %v, want a live session: a refused context retires nothing", live, err)
+		}
+		if got := m.MetricsSnapshot()["consecutive_player_context_failures"]; got != snap.ConsecutivePlayerContextFailures {
+			t.Errorf("/metrics says %v and /ping %d", got, snap.ConsecutivePlayerContextFailures)
+		}
+		return snap.ConsecutivePlayerContextFailures
+	}
+
+	if _, _, err := m.PlayerContext(ctx, "aaaaaaaaaaa"); !errors.Is(err, browser.ErrStatus2Unconfirmed) {
+		t.Fatalf("err = %v, want ErrStatus2Unconfirmed", err)
+	}
+	if _, _, err := m.PlayerContext(ctx, "bbbbbbbbbbb"); !errors.Is(err, browser.ErrStatus2Unconfirmed) {
+		t.Fatalf("err = %v, want ErrStatus2Unconfirmed", err)
+	}
+	// A video's stream token needs the same playback, and counts the same.
+	if _, _, err := m.Mint(ctx, scopeGVS, "ccccccccccc"); !errors.Is(err, browser.ErrStatus2Unconfirmed) {
+		t.Fatalf("Mint err = %v, want ErrStatus2Unconfirmed", err)
+	}
+	if got := run(); got != 3 {
+		t.Fatalf("refused in a row = %d, want 3: one per request, not per attempt", got)
+	}
+
+	mode.Store(unplayable)
+	if _, _, err := m.PlayerContext(ctx, "ddddddddddd"); !errors.Is(err, browser.ErrUnplayable) {
+		t.Fatalf("err = %v, want ErrUnplayable", err)
+	}
+	mode.Store(refuse)
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := m.PlayerContext(gone, "eeeeeeeeeee"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := run(); got != 3 {
+		t.Fatalf("refused in a row = %d, want 3 still: a video's own verdict and a caller who left say nothing of the session", got)
+	}
+
+	mode.Store(serve)
+	if _, _, err := m.PlayerContext(ctx, "fffffffffff"); err != nil {
+		t.Fatalf("PlayerContext: %v", err)
+	}
+	if got := run(); got != 0 {
+		t.Fatalf("refused in a row = %d after a served context, want 0", got)
+	}
+}
+
+// A slow refusal, such as an ad that outlasts its wait, can outlive the
+// caller's patience: the first attempt fails and the caller leaves during the
+// retry. The request was refused on its own, so it counts.
+func TestMinterCountsARefusalWhoseCallerLeftDuringTheRetry(t *testing.T) {
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	var calls atomic.Int64
+	m, _, _, _ := newTestMinterFull(
+		func(string) (browser.MintResult, error) { return browser.MintResult{Lifetime: 3600}, nil },
+		func(string) (browser.PlayerContext, error) {
+			if calls.Add(1) == 1 {
+				return browser.PlayerContext{}, fmt.Errorf("%w: budget expired; an ad was playing", browser.ErrStatus2Unconfirmed)
+			}
+			leave()
+			return browser.PlayerContext{}, ctx.Err()
+		},
+	)
+	if err := m.Warm(ctx); err != nil {
+		t.Fatalf("warm: %v", err)
+	}
+	if _, _, err := m.PlayerContext(ctx, "aaaaaaaaaaa"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := m.MetricsSnapshot()["consecutive_player_context_failures"]; got != 1 {
+		t.Errorf("refused in a row = %v, want 1: the first attempt failed while the caller was there", got)
+	}
+}
+
 // TestMinterPlayerContextStatus2TransientClears covers the recovery case: the
 // single in-place retry succeeds, with no relaunch and no rejection counted.
 func TestMinterPlayerContextStatus2TransientClears(t *testing.T) {

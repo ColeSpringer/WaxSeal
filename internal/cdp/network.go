@@ -32,6 +32,9 @@ type RequestEvent struct {
 	// was larger than the watch's limit, could not be read, or the load failed.
 	Body   []byte
 	Failed bool // RequestDone: the load failed or was canceled
+	// Size is how many bytes the response took on the wire, headers included,
+	// on RequestDone. It is known for a response too large to read back.
+	Size int64
 }
 
 const (
@@ -177,7 +180,7 @@ func (p *Page) requestEvent(ctx context.Context, msg eventMsg, bodyLimit int) (R
 		if json.Unmarshal(msg.params, &ev) != nil {
 			return RequestEvent{}, false
 		}
-		out := RequestEvent{Kind: RequestDone, RequestID: ev.RequestID}
+		out := RequestEvent{Kind: RequestDone, RequestID: ev.RequestID, Size: int64(ev.EncodedDataLength)}
 		// encodedDataLength counts the response's headers too, so a body just
 		// under the limit can be skipped. The limit only has to clear the bodies
 		// worth reading, which are far smaller than the ones that are not.

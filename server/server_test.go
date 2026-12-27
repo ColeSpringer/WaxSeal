@@ -1219,7 +1219,7 @@ func TestPingHealthFields(t *testing.T) {
 	if resp["keyed"] != true {
 		t.Errorf("keyed = %v, want true on a keyed daemon", resp["keyed"])
 	}
-	for _, k := range []string{"ok", "probe", "attest", "generation", "navigator_webdriver", "browser_proof_established", "last_browser_proof_outcome", "streaming_suspect", "reason", "browser_relaunched", "keyed", "consecutive_launch_failures", "consecutive_attestation_refusals"} {
+	for _, k := range []string{"ok", "probe", "attest", "generation", "navigator_webdriver", "browser_proof_established", "last_browser_proof_outcome", "streaming_suspect", "reason", "browser_relaunched", "keyed", "consecutive_launch_failures", "consecutive_attestation_refusals", "consecutive_player_context_failures"} {
 		if _, ok := resp[k]; !ok {
 			t.Errorf("/ping missing field %q", k)
 		}
@@ -3484,6 +3484,32 @@ func TestPingReportsRefusedLaunch(t *testing.T) {
 	msg, _ := resp["error"].(string)
 	if !strings.Contains(msg, "visitor_data not available") || strings.Contains(msg, "waxseal: ") {
 		t.Errorf("error = %q, want the launch failure without the internal prefix", msg)
+	}
+}
+
+// A session that answers the probe while it refuses every video asked of it
+// reads ok, so the answer counts the refused run.
+func TestPingCountsRefusedContexts(t *testing.T) {
+	unconfirmed := fmt.Errorf("%w: playback and buffering stalled", browser.ErrStatus2Unconfirmed)
+	s := liveServer(t, keyedOnly, map[string]*fakePlayerSession{"K": {abrURL: "https://r/ok", vd: "vd", pcErr: unconfirmed}})
+	proberOf(s, &fakeProber{})
+
+	for _, video := range []string{"aqz-KE-bpKQ", "dQw4w9WgXcQ"} {
+		r := httptest.NewRequest(http.MethodPost, "/player-context", strings.NewReader(`{"video_id":"`+video+`"}`))
+		r.Header.Set("X-API-Key", "K")
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("/player-context = %d %s, want 502", w.Code, w.Body)
+		}
+	}
+
+	code, resp := pingWith(t, s, "/ping?strict=true", "K")
+	if code != http.StatusOK || resp["ok"] != true || resp["reason"] != PingReasonOK {
+		t.Fatalf("probe = %d %v, want 200, ok true: the session answers", code, resp)
+	}
+	if resp["consecutive_player_context_failures"] != float64(2) {
+		t.Errorf("consecutive_player_context_failures = %v, want 2", resp["consecutive_player_context_failures"])
 	}
 }
 

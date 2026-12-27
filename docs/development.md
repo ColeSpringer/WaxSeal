@@ -37,6 +37,9 @@ video for the multitrack subtest of `TestPlayerContextFieldsHTTP`, which skips
 without one. `WAXSEAL_E2E_REFUSED_TZ=<zone>` names a timezone YouTube refuses
 sessions in from this host's address (`Asia/Tokyo` from the Americas) for
 `TestRefusedSessionsPingHTTP`, which skips without one.
+`WAXSEAL_E2E_AD_VIDEO=<id>` names a video YouTube opens on an ad for a
+signed-out viewer (most label music videos) for `TestPlayerContextUnderAnAdHTTP`,
+which skips without one, and when YouTube shows no ad that run.
 
 The `client` package is a reusable, consumer-agnostic HTTP client; the
 `provider/` module adapts it to the token-provider interface a streaming

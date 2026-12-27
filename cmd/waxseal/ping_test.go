@@ -484,6 +484,20 @@ func TestPingCLINamesARefusedLaunch(t *testing.T) {
 	}
 }
 
+// A session that answers while it refuses every video reads ok, so the probe
+// names the run beside it.
+func TestPingCLINamesRefusedContexts(t *testing.T) {
+	fake := &pingFake{}
+	srv := httptest.NewServer(http.HandlerFunc(fake.serve))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	fake.answer(http.StatusOK, `{"ok":true,"probe":"tenant","attest":"integrity","reason":"ok","consecutive_player_context_failures":26}`)
+	if out, err := runPingAgainst(t, addr); err != nil || out != "ok (attest=integrity, consecutive_player_context_failures=26)\n" {
+		t.Errorf("probe = (%q, %v), want the run counted", out, err)
+	}
+}
+
 // Sessions YouTube refused leave a daemon whose launches all succeed, so the
 // probe names the refused run as it names failed launches: past the wait, and
 // beside a session launched since that has not proved yet.

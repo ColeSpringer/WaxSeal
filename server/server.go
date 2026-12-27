@@ -531,22 +531,24 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	// report can still mark a proven session suspect. On failure the snapshot
 	// fields are zero except generation, the last-known one as in /metrics, and
 	// the launch failures behind a no-session, unless the probe was busy: that
-	// carries the live session's values. The refused run is in every answer.
+	// carries the live session's values. The refused sessions and the refused
+	// contexts in a row are in every answer.
 	body := map[string]any{
-		"ok":                               live,
-		"probe":                            PingProbeTenant,
-		"keyed":                            s.tenants.Keyed(),
-		"tenant":                           label,
-		"attest":                           snap.AttestKind,
-		"generation":                       snap.Generation,
-		"navigator_webdriver":              snap.Identity.Webdriver,
-		"browser_proof_established":        snap.BrowserProofEstablished,
-		"last_browser_proof_outcome":       snap.LastBrowserProofOutcome,
-		"streaming_suspect":                snap.StreamingSuspect,
-		"consecutive_launch_failures":      snap.ConsecutiveLaunchFailures,
-		"consecutive_attestation_refusals": snap.ConsecutiveAttestationRefusals,
-		"browser_relaunched":               browserRelaunched(rec),
-		"browser_idle":                     rec == browser.RecoverySuspended,
+		"ok":                                  live,
+		"probe":                               PingProbeTenant,
+		"keyed":                               s.tenants.Keyed(),
+		"tenant":                              label,
+		"attest":                              snap.AttestKind,
+		"generation":                          snap.Generation,
+		"navigator_webdriver":                 snap.Identity.Webdriver,
+		"browser_proof_established":           snap.BrowserProofEstablished,
+		"last_browser_proof_outcome":          snap.LastBrowserProofOutcome,
+		"streaming_suspect":                   snap.StreamingSuspect,
+		"consecutive_launch_failures":         snap.ConsecutiveLaunchFailures,
+		"consecutive_attestation_refusals":    snap.ConsecutiveAttestationRefusals,
+		"consecutive_player_context_failures": snap.ConsecutivePlayerContextFailures,
+		"browser_relaunched":                  browserRelaunched(rec),
+		"browser_idle":                        rec == browser.RecoverySuspended,
 	}
 	// Present only while a launch cool-down is open, like the envelope's field:
 	// any value there tells a reader to wait.

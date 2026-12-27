@@ -4,6 +4,7 @@ package provider_test
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,15 +27,16 @@ const waxsealE2ELogLevelEnv = "WAXSEAL_E2E_LOG_LEVEL"
 // testDaemonLogger routes the in-process daemon's logs, including the status-2
 // confirm outcome, to "go test -v" output instead of the server's default
 // discard logger. Every browser session the daemon launches shares it, so
-// warm-up and every later request log here.
-func testDaemonLogger(t *testing.T) *slog.Logger {
+// warm-up and every later request log here. also receives the same records,
+// for a test that reads the daemon's log.
+func testDaemonLogger(t *testing.T, also ...io.Writer) *slog.Logger {
 	level := slog.LevelInfo
 	if strings.EqualFold(os.Getenv(waxsealE2ELogLevelEnv), "debug") {
 		level = slog.LevelDebug
 	}
 	w := &testLogWriter{t: t}
 	t.Cleanup(w.close)
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
+	return slog.New(slog.NewTextHandler(io.MultiWriter(append([]io.Writer{w}, also...)...), &slog.HandlerOptions{Level: level}))
 }
 
 // testLogWriter is an io.Writer over t.Log, so each slog record becomes one

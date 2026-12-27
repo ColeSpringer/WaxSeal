@@ -277,6 +277,7 @@ type timing struct {
 	hardTimeout        time.Duration // bounds a whole proveFullLength call
 	gcDelay            time.Duration // idle time before the page's heap is collected
 	tokenWait          time.Duration // wait for the stream watch to deliver a context's token
+	adWait             time.Duration // how much longer a confirm may run under an ad
 }
 
 // withDefaults fills any non-positive field from the production values. A zero
@@ -300,6 +301,7 @@ func (t timing) withDefaults() timing {
 		{&t.hardTimeout, d.hardTimeout},
 		{&t.gcDelay, d.gcDelay},
 		{&t.tokenWait, d.tokenWait},
+		{&t.adWait, d.adWait},
 	} {
 		if *f.dst <= 0 {
 			*f.dst = f.def
@@ -327,6 +329,7 @@ func defaultTiming() timing {
 		hardTimeout:        fullLengthHardTimeout,
 		gcDelay:            heapCollectDelay,
 		tokenWait:          streamTokenWait,
+		adWait:             adWaitBudget,
 	}
 }
 
@@ -2168,6 +2171,10 @@ const playerDriveJS = `() => {
 // playerContextExtractJS reads the player context and returns it once videoID has
 // loaded and media has buffered. Until then, it returns polling state and the
 // evidence confirmTerminal needs to reject stale errors from previous loads.
+// An ad ahead of the video buffers in the same element and passes for it here.
+// confirmPastCap tells the two apart; a video short enough to skip the confirm
+// is served on the token its own stream requests carried, which the player
+// sends before the ad's media arrives.
 const playerContextExtractJS = `(videoId) => {
 	try {
 		const c = (typeof ytcfg !== 'undefined' && ytcfg) ? ytcfg : window.ytcfg;
@@ -2593,6 +2600,11 @@ const (
 	fullLengthStallWindow  = 8 * time.Second  // maximum time without playback progress
 	// fullLengthHardTimeout caps the whole proof, even with no caller deadline.
 	fullLengthHardTimeout = 60 * time.Second
+	// adWaitBudget is how much longer a confirm may run once an ad plays ahead
+	// of the video (see confirmPastCap). It outlasts two 15-second ads that
+	// cannot be skipped, and keeps one per-request attempt inside the minute a
+	// consumer allows a request.
+	adWaitBudget = 40 * time.Second
 )
 
 // Per-request status-1 confirmation uses a tighter budget than the session proof
@@ -2629,9 +2641,9 @@ const (
 	OutcomeVideoTooShort = "video-too-short"
 	// OutcomeCanceled means polling stopped before the probe reached a verdict.
 	OutcomeCanceled = "canceled"
-	// OutcomeConfirmUnavailable means the confirm could not start, for example
-	// because seekTo was unavailable. That points to a wedged page rather than a
-	// status-2 timing condition.
+	// OutcomeConfirmUnavailable means the confirm could not start or could not
+	// go on: seekTo was unavailable, or the page stopped answering. That points
+	// to a wedged or dead page rather than a status-2 timing condition.
 	OutcomeConfirmUnavailable = "confirm-unavailable"
 	// OutcomeAttestationRefused means YouTube answered the player's attested
 	// token with "attestation required" (see ErrAttestationRefused).
@@ -2652,6 +2664,11 @@ const playerSeekJS = `(seconds) => {
 // playerBufferedJS reports playback and buffering at the seek target. It also
 // returns the player state, player error, and current serverAbrStreamingUrl for
 // diagnostics.
+//
+// An ad plays in the video's own element while the player holds the video
+// unstarted, so the element's buffer and playhead are then the ad's. ad says
+// so, by the player's ad classes or its presenting player type (2 is an ad),
+// with the ad's playhead and length.
 const playerBufferedJS = `(target, tol) => {
 	try {
 		const p = document.getElementById('movie_player');
@@ -2668,7 +2685,12 @@ const playerBufferedJS = `(target, tol) => {
 		let state = -2; try { if (p && p.getPlayerState) state = Number(p.getPlayerState()); } catch (e) {}
 		let perr = 0; try { if (p && p.getPlayerError) perr = Number(p.getPlayerError() || 0); } catch (e) {}
 		let abr = ''; try { const j = (p && p.getPlayerResponse) ? p.getPlayerResponse() : null; abr = (j && j.streamingData && j.streamingData.serverAbrStreamingUrl) || ''; } catch (e) {}
-		return JSON.stringify({ current: cur, buffered_end: bufEnd, covers_target: coversTarget, state: state, player_error: perr, abr_url: abr });
+		let ad = false;
+		try { ad = !!p && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')); } catch (e) {}
+		try { if (!ad && p && p.getPresentingPlayerType) ad = Number(p.getPresentingPlayerType()) === 2; } catch (e) {}
+		const adTime = (ad && v) ? Number(v.currentTime || 0) : 0;
+		const adDuration = (ad && v && isFinite(v.duration)) ? Number(v.duration || 0) : 0;
+		return JSON.stringify({ current: cur, buffered_end: bufEnd, covers_target: coversTarget, state: state, player_error: perr, abr_url: abr, ad: ad, ad_time: adTime, ad_duration: adDuration });
 	} catch (e) {
 		return JSON.stringify({ error: String(e) });
 	}
@@ -2689,6 +2711,8 @@ type FullLengthProbe struct {
 	ElapsedMs         int     `json:"elapsed_ms"`          // elapsed wall-clock time
 	PlayerState       int     `json:"player_state"`        // last getPlayerState result
 	ContextURLChanged bool    `json:"context_url_changed"` // whether serverAbrStreamingUrl changed during the probe
+	AdSeen            bool    `json:"ad_seen"`             // an ad played ahead of the video during the probe
+	StreamConfirmed   bool    `json:"stream_confirmed"`    // full length was read off the video's stream requests, behind an ad
 }
 
 // proofCandidates lists fallback videos for the full-length proof, in order of
@@ -2855,8 +2879,9 @@ func (s *Session) proveFullLength(ctx context.Context, videoID string) (FullLeng
 	}
 
 	// Unlike the per-request gate, the session proof requires playback progress
-	// past the target as well as a buffer range that covers it.
-	cp, cerr := s.confirmPastCap(ctx, page, fullLengthTargetSecs, fullLengthTolSecs, establishedURL, time.Now().Add(tm.probeBudget),
+	// past the target as well as a buffer range that covers it. An ad holds the
+	// playhead, so under one the video's own stream answers.
+	cp, cerr := s.confirmPastCap(ctx, page, fullLengthTargetSecs, fullLengthTolSecs, establishedURL, time.Now().Add(tm.probeBudget), true,
 		func(b bufferedSample) bool {
 			return b.Current > float64(fullLengthTargetSecs)+fullLengthTolSecs && b.CoversTarget
 		})
@@ -2877,6 +2902,12 @@ type bufferedSample struct {
 	PlayerError  int     `json:"player_error"`
 	ABRURL       string  `json:"abr_url"`
 	Error        string  `json:"error"`
+	// Ad says an ad is playing in the video's element, and AdTime and
+	// AdDuration are its playhead and length. confirmPastCap then clears
+	// BufferedEnd and CoversTarget, which describe the ad's media.
+	Ad         bool    `json:"ad"`
+	AdTime     float64 `json:"ad_time"`
+	AdDuration float64 `json:"ad_duration"`
 }
 
 // confirmPastCap seeks to target and drives muted playback until confirmed accepts
@@ -2886,15 +2917,28 @@ type bufferedSample struct {
 // own. establishedURL names the playback to the stream watch, and records
 // whether the player switched SABR URLs during the probe.
 //
-// A failed seek returns OutcomeConfirmUnavailable because the confirm never ran.
+// An ad ahead of the video takes over its element and holds its playhead at
+// the target, for as long as the ad runs. Under one the element's buffer is
+// the ad's and is not read, a playing ad counts as progress, and the deadline
+// moves out by adWait, once. The player still fetches the video's media at the
+// target, a few seconds before the ad can end or be skipped. With
+// streamAnswers, media the stream watch saw served there (streamState.servedMs)
+// confirms in the element's place; without it the confirm waits for the ad to
+// end, or stops at once if the ad cannot end inside the wait. With no ad the
+// element stays the judge.
+//
+// A failed seek, a closed connection, or three failed samples in a row return
+// OutcomeConfirmUnavailable: the page could not run the confirm.
 // Only request cancellation is returned as an error; other negative outcomes are
 // encoded in the probe.
-func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target int, tol float64, establishedURL string, deadline time.Time, confirmed func(bufferedSample) bool) (FullLengthProbe, error) {
+func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target int, tol float64, establishedURL string, deadline time.Time, streamAnswers bool, confirmed func(bufferedSample) bool) (FullLengthProbe, error) {
 	// Scope CDP evals to the confirm deadline. The outer ctx still drives
 	// cancellation reporting, keeping caller cancellation distinct from timeout.
+	// An ad moves the deadline, and the evals with it.
+	unbound := page
 	dctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	page = page.Context(dctx)
+	page = unbound.Context(dctx)
 	tm := s.tuning()
 
 	probe := FullLengthProbe{TargetSeconds: target}
@@ -2927,7 +2971,10 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 	}
 
 	lastProgressAt := time.Now()
-	var lastCurrent, lastBuffered float64
+	var lastCurrent, lastBuffered, lastAd float64
+	// adNote names the ad the latest sample saw, for a negative outcome.
+	adNote := ""
+	evalErrs := 0 // failed samples in a row
 	for {
 		select {
 		case <-ctx.Done():
@@ -2941,32 +2988,66 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 		// last observed buffer position instead of a deadline-canceled CDP error.
 		if time.Now().After(deadline) {
 			probe.Outcome = OutcomeTargetNotBuffered
-			probe.Reason = fmt.Sprintf("budget expired at %.1fs/%ds target (state %d, buffered end %.1f)", probe.CurrentSeconds, target, probe.PlayerState, probe.BufferedEnd)
+			probe.Reason = fmt.Sprintf("budget expired at %.1fs/%ds target (state %d, buffered end %.1f)%s", probe.CurrentSeconds, target, probe.PlayerState, probe.BufferedEnd, adNote)
 			return probe, nil
 		}
 		_, _ = page.Eval(playerDriveJS)
 		obj, evalErr := page.Eval(playerBufferedJS, target, tol)
 		if evalErr != nil {
-			if time.Now().After(deadline) {
+			evalErrs++
+			gone := errors.Is(evalErr, cdp.ErrConnClosed)
+			if !gone && time.Now().After(deadline) {
 				probe.Outcome = OutcomeTargetNotBuffered
-				probe.Reason = "buffered probe eval error: " + evalErr.Error()
+				probe.Reason = "buffered probe eval error: " + evalErr.Error() + adNote
 				return probe, nil
 			}
-			// Retry transient CDP failures until the deadline. The debug log keeps
-			// slow confirms visible under load.
+			// A closed connection is a browser that is gone, and a page whose
+			// renderer died fails every sample at once. Stop on either as
+			// establish does, as a confirm that could not run, so the session is
+			// replaced now and not once the budget, or an ad's wait, has run out.
+			if gone || evalErrs >= 3 {
+				probe.Outcome = OutcomeConfirmUnavailable
+				probe.Reason = "the page stopped answering: " + evalErr.Error() + adNote
+				return probe, nil
+			}
 			s.log.Debug("waxseal: confirm-past-cap transient eval error; retrying", "err", evalErr)
 			continue
 		}
+		evalErrs = 0
 		var b bufferedSample
 		if jerr := json.Unmarshal([]byte(obj.Str()), &b); jerr != nil {
 			// A malformed payload may be transient, but it must not extend past the
 			// deadline.
 			if time.Now().After(deadline) {
 				probe.Outcome = OutcomeTargetNotBuffered
-				probe.Reason = "buffered probe decode error: " + jerr.Error()
+				probe.Reason = "buffered probe decode error: " + jerr.Error() + adNote
 				return probe, nil
 			}
 			continue
+		}
+		stream := s.streams.state(b.ABRURL, establishedURL)
+		adNote = ""
+		served := false
+		if b.Ad {
+			b.BufferedEnd, b.CoversTarget = 0, false
+			served = streamAnswers && stream.servedMs >= int64(target)*1000
+			adNote = fmt.Sprintf("; an ad was playing ahead of the video (%.0fs into its %.0fs)", b.AdTime, b.AdDuration)
+			if !probe.AdSeen {
+				probe.AdSeen = true
+				// The wait ends inside the caller's own deadline, such as the
+				// proof's hard timeout, so an ad that outlasts it is reported as
+				// one and not as a bare cancellation.
+				extended := deadline.Add(tm.adWait)
+				if limit, ok := ctx.Deadline(); ok && extended.After(limit.Add(-2*tm.poll)) {
+					extended = limit.Add(-2 * tm.poll)
+				}
+				if extended.After(deadline) {
+					deadline = extended
+					actx, cancelAd := context.WithDeadline(ctx, deadline)
+					defer cancelAd() // once: the first ad sample only
+					page = unbound.Context(actx)
+				}
+			}
 		}
 		probe.CurrentSeconds = b.Current
 		probe.BufferedEnd = b.BufferedEnd
@@ -2974,12 +3055,15 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 		if b.ABRURL != "" && b.ABRURL != establishedURL {
 			probe.ContextURLChanged = true
 		}
-		stream := s.streams.state(b.ABRURL, establishedURL)
 
-		if confirmed(b) {
+		if served || confirmed(b) {
 			probe.Outcome = OutcomeFullLength
 			probe.FullLength = true
 			probe.Reason = fmt.Sprintf("advanced to %.1fs and buffered to %.1fs past the %ds cap", b.Current, b.BufferedEnd, previewCapSecs)
+			if served {
+				probe.StreamConfirmed = true
+				probe.Reason = fmt.Sprintf("an ad held the player, and the video's own stream served media at %ds, past the %ds cap", target, previewCapSecs)
+			}
 			return probe, nil
 		}
 		// YouTube's own answer outranks waiting on the buffer: a refused session
@@ -2992,18 +3076,30 @@ func (s *Session) confirmPastCap(ctx context.Context, page pageDriver, target in
 		// A terminal player error will not recover within the probe budget.
 		if b.PlayerError != 0 {
 			probe.Outcome = OutcomeTargetNotBuffered
-			probe.Reason = fmt.Sprintf("player error %d (state %d) at %.1fs before reaching the target", b.PlayerError, b.State, b.Current)
+			probe.Reason = fmt.Sprintf("player error %d (state %d) at %.1fs before reaching the target%s", b.PlayerError, b.State, b.Current, adNote)
 			return probe, nil
 		}
+		// With no word from the stream, only the ad's end can confirm the video.
+		// An ad that will not end inside the wait ends the confirm now, which
+		// leaves the caller's time to the retry: its fresh load usually draws none.
+		if b.Ad && !streamAnswers {
+			if left := time.Duration((b.AdDuration - b.AdTime) * float64(time.Second)); left > time.Until(deadline) {
+				probe.Outcome = OutcomeTargetNotBuffered
+				probe.Reason = fmt.Sprintf("an ad with %.0fs left to run was playing ahead of the video, more than the confirm may wait, and this video is confirmed only by its own buffer", left.Seconds())
+				return probe, nil
+			}
+		}
 		// Buffer growth counts as liveness for the per-request gate; a successful
-		// confirm can fill the buffer before currentTime advances.
-		if b.Current > lastCurrent+0.25 || b.BufferedEnd > lastBuffered+0.25 {
+		// confirm can fill the buffer before currentTime advances. So does an ad's
+		// playhead moving, forward or back to the start of the next ad.
+		if b.Current > lastCurrent+0.25 || b.BufferedEnd > lastBuffered+0.25 || b.AdTime > lastAd+0.25 || b.AdTime < lastAd {
 			lastCurrent = b.Current
 			lastBuffered = b.BufferedEnd
+			lastAd = b.AdTime
 			lastProgressAt = time.Now()
 		} else if time.Since(lastProgressAt) > tm.stallWindow {
 			probe.Outcome = OutcomeTargetNotBuffered
-			probe.Reason = fmt.Sprintf("playback and buffering stalled at %.1fs (state %d, buffered end %.1f) before the confirm accepted a sample past the %ds target", b.Current, b.State, b.BufferedEnd, target)
+			probe.Reason = fmt.Sprintf("playback and buffering stalled at %.1fs (state %d, buffered end %.1f) before the confirm accepted a sample past the %ds target%s", b.Current, b.State, b.BufferedEnd, target, adNote)
 			if stream.coldStart {
 				probe.Reason += "; the page had not attested, so its player was still sending a cold-start token"
 			}
@@ -3163,10 +3259,12 @@ func (s *Session) establishStatus1(ctx context.Context, page pageDriver, videoID
 
 // confirmAndReRead runs the per-request confirmation, maps a failure to the
 // minter recovery class (see confirmError), then returns the context re-read
-// after the player transitions, on its own reReadBudget. band only labels the
-// diagnostic log line; it changes no confirm behavior.
+// after the player transitions, on its own reReadBudget. band labels the
+// diagnostic log line and says whether the stream may answer under an ad.
 func (s *Session) confirmAndReRead(ctx context.Context, page pageDriver, videoID string, target int, establishedURL string, confirmBudget time.Duration, band confirmBand, confirmed func(bufferedSample) bool) (playerContextRaw, error) {
-	cp, cerr := s.confirmPastCap(ctx, page, target, fullLengthTolSecs, establishedURL, time.Now().Add(confirmBudget), confirmed)
+	// The residual band proves itself by where its buffer ends, which the
+	// position of a request cannot show, so the stream does not answer for it.
+	cp, cerr := s.confirmPastCap(ctx, page, target, fullLengthTolSecs, establishedURL, time.Now().Add(confirmBudget), band == bandVerify, confirmed)
 	if cerr != nil {
 		return playerContextRaw{}, cerr // canceled
 	}
@@ -3190,6 +3288,8 @@ func (s *Session) confirmAndReRead(ctx context.Context, page pageDriver, videoID
 		"buffered_end", cp.BufferedEnd,
 		"current_seconds", cp.CurrentSeconds,
 		"outcome", cp.Outcome,
+		"ad", cp.AdSeen,
+		"stream_confirmed", cp.StreamConfirmed,
 		"final_url_matches_established", raw.ServerAbrStreamingURL == establishedURL,
 	)
 	if s.log.Enabled(ctx, slog.LevelDebug) {

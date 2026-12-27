@@ -123,7 +123,10 @@ launches keep failing, and `error` says where: at YouTube, or in the browser.
 `consecutive_attestation_refusals`, in every tenant answer, counts the
 sessions YouTube refused since one last passed its streaming proof, so it stays
 above 0 after the wait; check the [timezone](deployment.md#set-the-timezone)
-first.
+first. `consecutive_player_context_failures`, in every tenant answer too,
+counts the requests refused a video in a row since one was last served, a
+video's own verdict aside. A session can answer the probe and still serve no
+video, so a count that keeps growing is the only sign of it here.
 For status-code-only checks (k8s, `curl -f`, HAProxy), `?strict=true` (or a
 bare `?strict`) maps `probe-failed` to **503** and keeps `no-session`, `busy`,
 and healthy at **200**; `waxseal ping --strict` does the same. A value

@@ -3,6 +3,7 @@ package browser
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
@@ -120,6 +121,71 @@ func sent(id, url string, token []byte) cdp.RequestEvent {
 
 func done(id string, status byte) cdp.RequestEvent {
 	return cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: id, Body: protectionResponse(status)}
+}
+
+// sentAt is sent for a request the player made with its playhead at playerMs.
+func sentAt(id, url string, token []byte, playerMs uint64) cdp.RequestEvent {
+	return cdp.RequestEvent{Kind: cdp.RequestSent, RequestID: id, URL: url, PostData: sabrRequestAt(token, playerMs)}
+}
+
+// media ends a request with a response the size of one that carries media,
+// which the watch does not read back.
+func media(id string) cdp.RequestEvent {
+	return cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: id, Size: 2 << 20}
+}
+
+func TestSabrRequestPlayerMs(t *testing.T) {
+	// The state leads with other fields, as a real one does.
+	state := []byte{0x68, 0x01, 0xa8, 0x01, 0x02} // fields 13 and 21, varints
+	state = binary.AppendUvarint(append(state, 0xe0, 0x01), 100_000)
+	body := append([]byte{0x0a, byte(len(state))}, state...)
+	body = append(body, sabrRequest(testToken)...)
+	if got := sabrRequestPlayerMs(body); got != 100_000 {
+		t.Errorf("player time = %d ms, want 100000", got)
+	}
+	if got := sabrRequestPlayerMs(sabrRequestAt(testToken, 71_500)); got != 71_500 {
+		t.Errorf("player time = %d ms, want 71500", got)
+	}
+	for name, in := range map[string][]byte{
+		"empty body":         nil,
+		"no state":           sabrRequest(testToken),
+		"state without time": {0x0a, 0x02, 0x68, 0x01},
+		"truncated":          sabrRequestAt(testToken, 100_000)[:3],
+	} {
+		if got := sabrRequestPlayerMs(in); got != 0 {
+			t.Errorf("%s: player time = %d ms, want 0", name, got)
+		}
+	}
+}
+
+// Media answering a request that carried an attested token says how far into
+// the video YouTube serves this playback. A cold-start token's request, an
+// answer without media and a load that failed say nothing.
+func TestStreamWatchRecordsWhereMediaWasServed(t *testing.T) {
+	const u, moved = "https://r1.googlevideo.com/videoplayback?id=A", "https://r2.googlevideo.com/videoplayback?id=B"
+	w := newStreamWatch()
+
+	w.observe(sentAt("1", u, coldStartToken, 100_000))
+	w.observe(media("1"))
+	w.observe(sentAt("2", u, testToken, 100_000))
+	w.observe(done("2", protectionOK))
+	w.observe(sentAt("3", u, testToken, 100_000))
+	w.observe(cdp.RequestEvent{Kind: cdp.RequestDone, RequestID: "3", Size: 2 << 20, Failed: true})
+	if got := w.state(u).servedMs; got != 0 {
+		t.Fatalf("served to %d ms with no media answering an attested request, want 0", got)
+	}
+
+	w.observe(sentAt("4", u, testToken, 100_000))
+	w.observe(media("4"))
+	w.observe(sentAt("5", u, testToken, 5_000))
+	w.observe(media("5"))
+	if got := w.state(u).servedMs; got != 100_000 {
+		t.Fatalf("served to %d ms, want the furthest position media answered, 100000", got)
+	}
+	// Either of a playback's stream URLs answers for it.
+	if got := w.state(moved, u).servedMs; got != 100_000 {
+		t.Errorf("served to %d ms under the playback's other URL, want 100000", got)
+	}
 }
 
 // The watch keeps a playback's attested token and reads a refusal only off a
