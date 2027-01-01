@@ -252,6 +252,7 @@ type pageDriver interface {
 	SetBypassCSP(enabled bool) error
 	SetUserAgentOverride(req *cdp.NetworkSetUserAgentOverride) error
 	WaitCrash(ctx context.Context) string
+	Disconnected() bool
 	CollectGarbage() error
 	WatchRequests(urlContains string, bodyLimit int) (<-chan cdp.RequestEvent, func(), error)
 }
@@ -1015,13 +1016,14 @@ func (p *Pool) IdleCloses() int64 {
 
 // NewSession creates a fresh isolated browser context and parks a Session in it.
 // Closing the Session disposes its context without closing the shared browser. If
-// the shared Chromium has died, NewSession relaunches it once and retries.
-func (p *Pool) NewSession(ctx context.Context, videoID string) (*Session, error) {
+// the shared Chromium has died, NewSession relaunches it once and retries. The
+// session logs to log, and the pool to its own logger.
+func (p *Pool) NewSession(ctx context.Context, videoID string, log *slog.Logger) (*Session, error) {
 	inst, err := p.checkout(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s, err := p.sessionOn(ctx, inst, videoID)
+	s, err := p.sessionOn(ctx, inst, videoID, log)
 	if err != nil {
 		p.release()
 		return nil, err
@@ -1036,7 +1038,7 @@ func (p *Pool) NewSession(ctx context.Context, videoID string) (*Session, error)
 }
 
 // sessionOn is NewSession once the browser is checked out.
-func (p *Pool) sessionOn(ctx context.Context, inst *browserInstance, videoID string) (*Session, error) {
+func (p *Pool) sessionOn(ctx context.Context, inst *browserInstance, videoID string, log *slog.Logger) (*Session, error) {
 	// Bind the context creation to the caller's ctx so an unresponsive browser
 	// cannot hang the request past its deadline.
 	incog, err := inst.browser.Context(ctx).Incognito()
@@ -1047,8 +1049,7 @@ func (p *Pool) sessionOn(ctx context.Context, inst *browserInstance, videoID str
 		if p.ping(context.Background(), inst) == nil {
 			return nil, markLocal(ctx, fmt.Errorf("waxseal: new browser context: %w", err))
 		}
-		p.opts.Logger.Warn("waxseal: pooled chromium is unreachable; relaunching", "err", err)
-		inst, err = p.relaunch(ctx, inst)
+		inst, err = p.relaunchLost(ctx, inst, err)
 		if err != nil {
 			return nil, err
 		}
@@ -1066,7 +1067,9 @@ func (p *Pool) sessionOn(ctx context.Context, inst *browserInstance, videoID str
 	}
 	// The UA override is cached per instance (see uaOverrideCache), so a relaunch
 	// re-captures it.
-	s, err := setupSession(ctx, incog, videoID, p.opts, &inst.uaOverride)
+	opts := p.opts
+	opts.Logger = log
+	s, err := setupSession(ctx, incog, videoID, opts, &inst.uaOverride)
 	if err != nil {
 		dispose()
 		return nil, err
@@ -1256,6 +1259,18 @@ func (e *RelaunchBackoffError) Error() string {
 // browser, and only a session's checkout does (see launchOver).
 func (p *Pool) relaunch(ctx context.Context, stale *browserInstance) (*browserInstance, error) {
 	return p.launchOver(ctx, stale, false)
+}
+
+// relaunchLost is relaunch for a session that found stale unreachable, with
+// cause. Only a relaunch that ran is logged: one that failed is the caller's to
+// log, and one the backoff refused would log at the request rate.
+func (p *Pool) relaunchLost(ctx context.Context, stale *browserInstance, cause error) (*browserInstance, error) {
+	inst, err := p.relaunch(ctx, stale)
+	if err != nil {
+		return nil, err
+	}
+	p.opts.Logger.Warn("waxseal: pooled chromium was unreachable; relaunched it", "err", cause)
+	return inst, nil
 }
 
 // launchOver is relaunch, and with wake set the launch that ends a suspension.
@@ -1911,6 +1926,11 @@ func (s *Session) WaitCrash(ctx context.Context) string {
 	}
 	return s.page.WaitCrash(ctx)
 }
+
+// Disconnected reports whether the connection to the session's browser is gone.
+// A call that failed for that reason finds it true already, where WaitCrash may
+// not have returned yet.
+func (s *Session) Disconnected() bool { return s.page != nil && s.page.Disconnected() }
 
 // Ping checks whether the session page answers a CDP request. It does not mint or
 // establish the session.

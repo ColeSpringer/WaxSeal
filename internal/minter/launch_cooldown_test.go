@@ -347,20 +347,24 @@ func TestAttestedSessionClearsLaunchCooldown(t *testing.T) {
 
 // A launch that did not run to a verdict opens no window: the pool is shut or
 // backing off on its own clock, or the browser died under it. None of them
-// says the next launch would fail.
+// says the next launch would fail. A browser that died warns each time, since
+// nothing else says why the request was refused; the other two would warn at
+// the request rate, or at every shutdown.
 func TestUngradedLaunchFailuresOpenNoCooldown(t *testing.T) {
 	backoff := &browser.RelaunchBackoffError{Wait: 7 * time.Second, Streak: 2}
 	for _, tc := range []struct {
-		name string
-		err  error
+		name  string
+		err   error
+		warns int // over the two launches
 	}{
-		{"pool backoff", backoff},
-		{"pool closed", browser.ErrPoolClosed},
-		{"browser died", fmt.Errorf("waxseal: navigate landing page: %w", browser.ErrConnClosed)},
+		{"pool backoff", backoff, 0},
+		{"pool closed", browser.ErrPoolClosed, 0},
+		{"browser died", fmt.Errorf("waxseal: navigate landing page: %w", browser.ErrConnClosed), 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts atomic.Int64
-			m := newBareMinter(0, 0)
+			var logs bytes.Buffer
+			m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}, 0, 0)
 			m.launch = func(context.Context) (minterSession, error) {
 				attempts.Add(1)
 				return nil, tc.err
@@ -377,61 +381,67 @@ func TestUngradedLaunchFailuresOpenNoCooldown(t *testing.T) {
 			if got := m.MetricsSnapshot()["consecutive_launch_failures"]; got != 0 {
 				t.Errorf("consecutive_launch_failures = %v, want 0", got)
 			}
+			warns, lines := len(warnings(logs.String(), tc.err.Error())), strings.Count(logs.String(), tc.err.Error())
+			if warns != tc.warns || lines != 2 {
+				t.Errorf("%d lines name the failure, %d of them warnings; want one a launch and %d warnings; log:\n%s", lines, warns, tc.warns, logs.String())
+			}
 		})
 	}
 }
 
 // A token the aged generation cached outlives a replacement that cannot be
-// launched, and the cool-down must not take that away: the request is served
-// from the cache whether its launch failed or was refused. Only the failed
-// launch warns. A refusal is instant, so warning for each would log at the
-// request rate for the whole window.
+// launched, and the wait before the next launch must not take that away: the
+// request is served from the cache whether its launch failed or was refused.
+// Only the failed launch warns. A refusal is instant, so warning for each would
+// log at the request rate for the whole window.
 func TestLaunchCooldownKeepsServingTheAgedCache(t *testing.T) {
-	var attempts atomic.Int64
-	var fail atomic.Bool
-	var logs bytes.Buffer
-	m := newBareMinter(0, 0)
-	m.log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	m.launch = func(context.Context) (minterSession, error) {
-		attempts.Add(1)
-		if fail.Load() {
-			return nil, errRefused
-		}
-		return &fakeSession{mint: okMint}, nil
-	}
-	ctx := context.Background()
-	if _, cached, err := m.Mint(ctx, "gvs", "b"); err != nil || cached {
-		t.Fatalf("first mint: cached=%v err=%v, want a fresh token", cached, err)
-	}
-	m.mu.Lock()
-	m.attestedAt = time.Now().Add(-48 * time.Hour)
-	m.mu.Unlock()
-	fail.Store(true)
-
 	const requests = 5
-	for i := range requests {
-		if _, cached, err := m.Mint(ctx, "gvs", "b"); err != nil || !cached {
-			t.Fatalf("mint %d on the aged generation: cached=%v err=%v, want the cached token", i+1, cached, err)
-		}
-	}
-	if got := attempts.Load(); got != 2 {
-		t.Errorf("launch attempts = %d, want 2 (the first session, then one failed replacement)", got)
-	}
-	const line = "serving a cached token from the aged generation"
-	var warns, debugs int
-	for l := range strings.Lines(logs.String()) {
-		if !strings.Contains(l, line) {
-			continue
-		}
-		switch {
-		case strings.Contains(l, "level=WARN"):
-			warns++
-		case strings.Contains(l, "level=DEBUG"):
-			debugs++
-		}
-	}
-	if warns != 1 || debugs != requests-1 {
-		t.Errorf("aged-cache lines: %d at warn, %d at debug; want 1 and %d", warns, debugs, requests-1)
+	for _, tc := range []struct {
+		name     string
+		fail     func(n int64) error // what the n-th replacement launch meets
+		launches int64               // the first session's included
+	}{
+		{"launch cool-down", func(int64) error { return errRefused }, 2},
+		// The browser dies, and its pool refuses to start another for a while.
+		{"browser backoff", func(n int64) error {
+			if n == 1 {
+				return fmt.Errorf("waxseal: relaunch chromium: %w", browser.ErrConnClosed)
+			}
+			return &browser.RelaunchBackoffError{Wait: 10 * time.Second, Streak: 1}
+		}, 1 + requests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var launches atomic.Int64
+			var logs bytes.Buffer
+			m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}, 0, 0)
+			m.launch = func(context.Context) (minterSession, error) {
+				if n := launches.Add(1); n > 1 {
+					return nil, tc.fail(n - 1)
+				}
+				return &fakeSession{mint: okMint}, nil
+			}
+			ctx := context.Background()
+			if _, cached, err := m.Mint(ctx, "gvs", "b"); err != nil || cached {
+				t.Fatalf("first mint: cached=%v err=%v, want a fresh token", cached, err)
+			}
+			m.mu.Lock()
+			m.attestedAt = time.Now().Add(-48 * time.Hour)
+			m.mu.Unlock()
+
+			for i := range requests {
+				if _, cached, err := m.Mint(ctx, "gvs", "b"); err != nil || !cached {
+					t.Fatalf("mint %d on the aged generation: cached=%v err=%v, want the cached token", i+1, cached, err)
+				}
+			}
+			if got := launches.Load(); got != tc.launches {
+				t.Errorf("launch attempts = %d, want %d", got, tc.launches)
+			}
+			const line = "serving a cached token from the aged generation"
+			warns, lines := len(warnings(logs.String(), line)), strings.Count(logs.String(), line)
+			if warns != 1 || lines != requests {
+				t.Errorf("%d lines for %d cached answers, %d of them warnings; want one each and 1 warning", lines, requests, warns)
+			}
+		})
 	}
 }
 

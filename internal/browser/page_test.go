@@ -214,6 +214,8 @@ func (p fakePage) WaitCrash(context.Context) string {
 	return p.crash
 }
 
+func (p fakePage) Disconnected() bool { return false }
+
 func (p fakePage) CollectGarbage() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

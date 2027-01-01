@@ -75,6 +75,25 @@ func TestConnTeardownClosesPipes(t *testing.T) {
 	}
 }
 
+// A caller whose call failed because the browser went away asks Disconnected at
+// once, so it has to be true by then.
+func TestDisconnectedByTheTimeACallFails(t *testing.T) {
+	for range 200 {
+		c, _, respW := newPipeConn(t)
+		p := &Page{conn: c, ctx: context.Background(), sessionID: "s"}
+		if p.Disconnected() {
+			t.Fatal("Disconnected on a live connection")
+		}
+		go respW.Close() // the EOF an exiting browser leaves
+		if err := p.SetBypassCSP(true); !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("call = %v, want ErrConnClosed", err)
+		}
+		if !p.Disconnected() {
+			t.Fatal("the call failed on a lost connection and Disconnected is still false")
+		}
+	}
+}
+
 // newPipeConn wires a Conn to two of the transport's own pipe pairs so a test
 // can act as the browser: it reads requests from reqR and writes responses to
 // respW.

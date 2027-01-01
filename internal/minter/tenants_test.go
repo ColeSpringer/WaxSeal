@@ -1,11 +1,13 @@
 package minter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/colespringer/waxseal/internal/browser"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,7 +21,7 @@ import (
 func newTestTenants(keys map[string]string) (*Tenants, *int64) {
 	var calls int64
 	tn := NewTenants(nil, "v", keys, browser.Options{}, 0, 0)
-	tn.newSession = func(context.Context, string) (minterSession, error) {
+	tn.newSession = func(context.Context, string, *slog.Logger) (minterSession, error) {
 		n := atomic.AddInt64(&calls, 1)
 		return &fakeSession{
 			id: browser.Identity{VisitorData: fmt.Sprintf("vd-%d", n)},
@@ -45,6 +47,33 @@ func TestTenantsKeylessSharesOneTenant(t *testing.T) {
 	}
 	if l1 != defaultTenant || l2 != defaultTenant {
 		t.Errorf("labels = %q,%q, want both %q", l1, l2, defaultTenant)
+	}
+}
+
+// /ping counts each tenant's failures apart, so every line a tenant's minter or
+// its browser session logs has to say whose it is.
+func TestTenantLogsNameTheTenant(t *testing.T) {
+	var logs bytes.Buffer
+	keys := map[string]string{"KEYA": "alice", "KEYB": "bob"}
+	tn := NewTenants(nil, "v", keys, browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
+	tn.newSession = func(_ context.Context, _ string, log *slog.Logger) (minterSession, error) {
+		log.Warn("the session's own line")
+		return nil, errRefused
+	}
+	for key, label := range keys {
+		m, _, err := tn.Minter(key)
+		if err != nil {
+			t.Fatalf("Minter(%s): %v", label, err)
+		}
+		logs.Reset()
+		if err := m.Warm(context.Background()); !errors.Is(err, errRefused) {
+			t.Fatalf("Warm = %v, want the refused launch", err)
+		}
+		for _, line := range []string{"the session's own line", "minter: session launch failed"} {
+			if got := warnings(logs.String(), line); len(got) != 1 || !strings.Contains(got[0], "tenant="+label) {
+				t.Errorf("%s: %q logged as %q, want one line that names the tenant", label, line, got)
+			}
+		}
 	}
 }
 
@@ -260,7 +289,7 @@ func TestMinterAfterCloseLaunchesThroughTheRegistry(t *testing.T) {
 	opts := browser.Options{ChromeBin: filepath.Join(t.TempDir(), "no-such-chrome")}
 	tn := NewTenants(nil, "v", map[string]string{"K": "alice"}, opts, 0, 0)
 	var calls int
-	tn.newSession = func(context.Context, string) (minterSession, error) {
+	tn.newSession = func(context.Context, string, *slog.Logger) (minterSession, error) {
 		calls++
 		return nil, browser.ErrPoolClosed // what poolSession answers once the pool is gone
 	}

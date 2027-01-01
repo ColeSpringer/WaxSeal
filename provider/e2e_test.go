@@ -277,6 +277,69 @@ func TestWaxTapSidecarFullLengthHTTP(t *testing.T) {
 	}
 }
 
+// botChecked refuses WaxTap's own /player requests and watch pages, as YouTube
+// does with a bot check. Everything else goes through, and the daemon's browser
+// is not behind it.
+type botChecked struct{}
+
+func (botChecked) RoundTrip(req *http.Request) (*http.Response, error) {
+	const refusal = `{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you\u2019re not a bot"}}`
+	var body string
+	switch {
+	case strings.HasSuffix(req.URL.Path, "/v1/player"):
+		body = refusal
+	case req.URL.Path == "/watch":
+		body = "<html><script>var ytInitialPlayerResponse = " + refusal + ";</script></html>"
+	default:
+		return http.DefaultTransport.RoundTrip(req)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+// A consumer looks a video up before it downloads it. Where YouTube refuses
+// WaxTap's own clients the lookup is read through the daemon, which must state
+// what they would have, and the download then asks for the same video again.
+func TestLookupThenStreamBehindABotCheckHTTP(t *testing.T) {
+	base := startColdDaemon(t)
+	p := provider.New(client.New(base, client.WithAPIKey(os.Getenv("WAXSEAL_KEY"))))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	tap, err := waxtap.New(waxtap.Options{
+		HTTPClient:            &http.Client{Transport: botChecked{}, Timeout: 120 * time.Second},
+		POTokenProvider:       p,
+		PlayerContextProvider: p,
+	})
+	if err != nil {
+		t.Fatalf("waxtap.New: %v", err)
+	}
+	info, err := tap.InfoResult(ctx, bbbURL, waxtap.InfoBasic)
+	if err != nil {
+		t.Fatalf("InfoResult: %v, want the lookup read through the daemon", err)
+	}
+	if info.Client != clientWebContext {
+		t.Errorf("info.Client = %q, want %q", info.Client, clientWebContext)
+	}
+	v := info.Video
+	if v.Title == "" || v.Author == "" || !strings.HasPrefix(v.ChannelID, "UC") || v.Description == "" ||
+		v.Duration < 10*time.Minute || len(v.Thumbnails) == 0 {
+		t.Errorf("looked up title %q, author %q (%s), %v long, %d thumbnails, description of %d bytes; want all of them stated",
+			v.Title, v.Author, v.ChannelID, v.Duration, len(v.Thumbnails), len(v.Description))
+	}
+	// A consumer names its file by the format it will be given.
+	if _, err := format.BestForTarget(v.Formats, format.MinimizeLoss(), format.Target{}); err != nil {
+		t.Errorf("no audio to select among the %d formats looked up: %v", len(v.Formats), err)
+	}
+
+	n, stream, fellBack, warnings, ok := streamWEBContext(t, ctx, p, p, bbbURL)
+	if fellBack || stream.Client != clientWebContext {
+		t.Errorf("stream client = %q (fell back: %v), want %q: the daemon refused a video it had just served", stream.Client, fellBack, clientWebContext)
+	}
+	if ok {
+		requireFullLength(t, n, stream, "after a lookup of the same video", warnings)
+	}
+}
+
 // A proof completed on the landing video must apply to another long video.
 func TestPlayerContextCrossVideoFullLengthHTTP(t *testing.T) {
 	base := startColdDaemon(t)

@@ -126,7 +126,8 @@ above 0 after the wait; check the [timezone](deployment.md#set-the-timezone)
 first. `consecutive_player_context_failures`, in every tenant answer too,
 counts the requests refused a video in a row since one was last served, a
 video's own verdict aside. A session can answer the probe and still serve no
-video, so a count that keeps growing is the only sign of it here.
+video, so a count that keeps growing is the only sign of it here; the log says
+why.
 For status-code-only checks (k8s, `curl -f`, HAProxy), `?strict=true` (or a
 bare `?strict`) maps `probe-failed` to **503** and keeps `no-session`, `busy`,
 and healthy at **200**; `waxseal ping --strict` does the same. A value
@@ -177,8 +178,9 @@ Edge on its own, since Edge reports a different browser identity. Profiles live
 under `%TEMP%`, and Ctrl-C stops the daemon as elsewhere. The container is
 still the recommended deployment on every host.
 
-Debug logging (`-v`) includes full video IDs and the `id`, `expire`, and `spc`
-parameters of streaming URLs, which INFO lines leave out.
+Debug logging (`-v`) includes the full ID of each requested video and the `id`,
+`expire`, and `spc` parameters of streaming URLs. INFO lines leave both out; a
+warning can name the video it is about.
 
 CLI exit codes: `0` success, `1` runtime failure, `2` usage error, `3`
 unavailable video, `130` interruption of a one-shot command; `server` exits 0

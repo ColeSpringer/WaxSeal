@@ -1,11 +1,11 @@
 github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAwZ/2OOE=
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
-github.com/colespringer/waxflow v0.0.0-20261224151604-a9e259607574 h1:n32T6qkemsCHYebuNEc8S0XZAfYlcfwZY9peRQV9SPM=
-github.com/colespringer/waxflow v0.0.0-20261224151604-a9e259607574/go.mod h1:8mAo9F494kAckHAdJRd6xQa3xJsjOYhy+6C096s1ans=
-github.com/colespringer/waxlabel v1.15.0 h1:PPjANyeRjee0KwnwP5eepfNI4i7+2JQ7cfI77hSVBNQ=
-github.com/colespringer/waxlabel v1.15.0/go.mod h1:3oPuyBo4NNl3ZlXUfgja2lX+34OjwMnBjPgY/kOlVTw=
-github.com/colespringer/waxtap/v3 v3.11.0 h1:VXZoC0tfFnjk9sWkNi4cGes6LO6pMxQLyyKfQ+u9Q2o=
-github.com/colespringer/waxtap/v3 v3.11.0/go.mod h1:dwrp9kxbcvsXCz2risS8onIAdT0+ubOT9DasZ2umHl8=
+github.com/colespringer/waxflow v0.0.0-20261231183031-4e2fc00a7e06 h1:qI5l4e4WKRh18JNPUxMhJRB48y60heHR+FWksDtqZiM=
+github.com/colespringer/waxflow v0.0.0-20261231183031-4e2fc00a7e06/go.mod h1:8mAo9F494kAckHAdJRd6xQa3xJsjOYhy+6C096s1ans=
+github.com/colespringer/waxlabel v1.16.0 h1:enCwV7PSl8QOKDnSsoAyHkioiMJ5kfYiRufTI01j79M=
+github.com/colespringer/waxlabel v1.16.0/go.mod h1:3oPuyBo4NNl3ZlXUfgja2lX+34OjwMnBjPgY/kOlVTw=
+github.com/colespringer/waxtap/v3 v3.12.0 h1:BgxvT2K/R6kY2bd4OqwI2Z1qzCs3Yjpi4dKIVz1JVlw=
+github.com/colespringer/waxtap/v3 v3.12.0/go.mod h1:t5Qs3VqNqzScdPlrjc7292QEj6NUjcCHHSVUxol7YgI=
 github.com/dlclark/regexp2/v2 v2.12.0 h1:GsCgDZZeHluUDHASr2yqQonZk4Tma5LFmLH9CSsFFEE=
 github.com/dlclark/regexp2/v2 v2.12.0/go.mod h1:avUrQvPaLz2DrFNHJF0taWAFFX2C1GMSSoeiqFjcBmU=
 github.com/dop251/goja v0.0.0-20261103214539-f5d1d0025744 h1:E95O+lUt1eHHU9WgkxVbJPYS+G44BQj0aukJqucNScw=

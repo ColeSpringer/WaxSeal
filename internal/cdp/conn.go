@@ -408,9 +408,8 @@ func (c *Conn) write(ctx context.Context, data []byte) error {
 		})
 	}
 	if _, err := c.wpipe.Write(data); err != nil {
-		werr := fmt.Errorf("cdp: write: %w", err)
-		c.forceClose(werr)
-		return werr
+		c.forceClose(fmt.Errorf("cdp: write: %w", err))
+		return c.closeErr // ErrConnClosed, as every other caller gets
 	}
 	return nil
 }

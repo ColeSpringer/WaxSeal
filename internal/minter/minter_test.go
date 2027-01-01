@@ -37,6 +37,9 @@ type fakeSession struct {
 	lastProbe   browser.FullLengthProbe
 	lastProbeAt time.Time
 	closed      atomic.Bool
+	// disconnected is a browser connection that is gone, which the crash
+	// watcher has yet to act on.
+	disconnected atomic.Bool
 
 	// proofMu guards the establishment bookkeeping, which a player-context call
 	// writes while a concurrent health probe reads it.
@@ -121,7 +124,20 @@ func (f *fakeSession) Established() bool {
 func (f *fakeSession) LastProof() (browser.FullLengthProbe, time.Time) {
 	return f.lastProbe, f.lastProbeAt
 }
-func (f *fakeSession) Close() { f.closed.Store(true) }
+func (f *fakeSession) Disconnected() bool { return f.disconnected.Load() }
+func (f *fakeSession) Close()             { f.closed.Store(true) }
+
+// warnings returns the warnings in logs that contain text.
+func warnings(logs, text string) []string {
+	logs = strings.ReplaceAll(logs, `\"`, `"`) // as the errors spell it
+	var out []string
+	for line := range strings.Lines(logs) {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, text) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
 
 // newBareMinter builds a browserless Minter. The attestation pre-mint still
 // runs, so several tests count one more mint than the requests they make.
@@ -868,6 +884,7 @@ func TestMinterCountsARefusalWhoseCallerLeftDuringTheRetry(t *testing.T) {
 	ctx, leave := context.WithCancel(context.Background())
 	defer leave()
 	var calls atomic.Int64
+	var logs bytes.Buffer
 	m, _, _, _ := newTestMinterFull(
 		func(string) (browser.MintResult, error) { return browser.MintResult{Lifetime: 3600}, nil },
 		func(string) (browser.PlayerContext, error) {
@@ -878,6 +895,7 @@ func TestMinterCountsARefusalWhoseCallerLeftDuringTheRetry(t *testing.T) {
 			return browser.PlayerContext{}, ctx.Err()
 		},
 	)
+	m.log = slog.New(slog.NewTextHandler(&logs, nil))
 	if err := m.Warm(ctx); err != nil {
 		t.Fatalf("warm: %v", err)
 	}
@@ -886,6 +904,244 @@ func TestMinterCountsARefusalWhoseCallerLeftDuringTheRetry(t *testing.T) {
 	}
 	if got := m.MetricsSnapshot()["consecutive_player_context_failures"]; got != 1 {
 		t.Errorf("refused in a row = %v, want 1: the first attempt failed while the caller was there", got)
+	}
+	// Counted, so the log says how it ended, and on what.
+	ended := warnings(logs.String(), "minter: player-context request ended")
+	if len(ended) != 1 || !strings.Contains(ended[0], "context canceled") || !strings.Contains(ended[0], "an ad was playing") {
+		t.Errorf("lines on how the request ended = %q, want one with the cancellation and the attempt's failure", ended)
+	}
+}
+
+// The count in /ping says that contexts are refused and not why, so the log
+// has to: one warning per refused request, with the failure that refused it.
+func TestMinterLogsWhyAContextWasRefused(t *testing.T) {
+	unconfirmed := func(at string) error {
+		return fmt.Errorf("%w: budget expired at %s", browser.ErrStatus2Unconfirmed, at)
+	}
+	incomplete := func(what string) error { return fmt.Errorf("%w: no %s", browser.ErrIncompleteContext, what) }
+	for _, tc := range []struct {
+		name     string
+		failures []error // one per attempt, the last one refusing the request
+	}{
+		{"unconfirmed, and again on the retry", []error{unconfirmed("3.0s"), unconfirmed("4.0s")}},
+		{"incomplete, and again on the retry", []error{incomplete("po_token"), incomplete("audio formats")}},
+		{"failed on the replacement as well", []error{errors.New("extract: one"), errors.New("extract: two"), errors.New("extract: three")}},
+		{"unconfirmed on the replacement", []error{botCheck(), unconfirmed("5.0s")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
+			attempt := 0
+			m.launch = func(context.Context) (minterSession, error) {
+				return &fakeSession{mint: okMint, playerCtx: func(string) (browser.PlayerContext, error) {
+					attempt++
+					return browser.PlayerContext{}, tc.failures[attempt-1]
+				}}, nil
+			}
+			last := tc.failures[len(tc.failures)-1]
+			if _, _, err := m.PlayerContext(context.Background(), "aaaaaaaaaaa"); !errors.Is(err, last) {
+				t.Fatalf("err = %v, want the last attempt's failure, %v", err, last)
+			}
+			if attempt != len(tc.failures) {
+				t.Fatalf("attempts = %d, want %d", attempt, len(tc.failures))
+			}
+			refusals := warnings(logs.String(), "minter: refusing player-context")
+			if len(refusals) != 1 {
+				t.Fatalf("%d warnings say the context was refused, want 1; log:\n%s", len(refusals), logs.String())
+			}
+			for _, want := range []string{"video_id=aaaaaaaaaaa", last.Error()} {
+				if !strings.Contains(refusals[0], want) {
+					t.Errorf("refusal line %q does not say %q", refusals[0], want)
+				}
+			}
+			for _, failure := range tc.failures {
+				if len(warnings(logs.String(), failure.Error())) == 0 {
+					t.Errorf("no warning names %q; log:\n%s", failure, logs.String())
+				}
+			}
+		})
+	}
+}
+
+// A lost browser connection fails the request and wakes the crash watcher at the
+// same moment, and on a busy host the request can get there first. It takes the
+// replacement all the same, and the crash counts once.
+func TestARequestAheadOfTheCrashWatcherTakesTheReplacement(t *testing.T) {
+	ctx := context.Background()
+	die := func(fs *fakeSession) error {
+		fs.disconnected.Store(true)
+		return errDeadPage
+	}
+	playerContext := func(m *Minter) error { _, _, err := m.PlayerContext(ctx, "aaaaaaaaaaa"); return err }
+	for _, tc := range []struct {
+		name string
+		dies func(fs *fakeSession)
+		ask  func(m *Minter) error
+	}{
+		{"proof", func(fs *fakeSession) { fs.onEstablish = func() error { return die(fs) } }, playerContext},
+		{"context", func(fs *fakeSession) {
+			fs.playerCtx = func(string) (browser.PlayerContext, error) { return browser.PlayerContext{}, die(fs) }
+		}, playerContext},
+		{"token", func(fs *fakeSession) {
+			fs.mint = func(id string) (browser.MintResult, error) {
+				if id == "vd" { // the attestation pre-mint, not the request
+					return okMint(id)
+				}
+				return browser.MintResult{}, die(fs)
+			}
+		}, func(m *Minter) error { _, _, err := m.Mint(ctx, "player", "aaaaaaaaaaa"); return err }},
+		{"session export", func(fs *fakeSession) {
+			fs.cookiesFn = func() ([]*http.Cookie, error) { return nil, die(fs) }
+		}, func(m *Minter) error { _, _, _, err := m.SessionSnapshot(ctx); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, sessions := newScriptedMinter(func(n int, fs *fakeSession) {
+				if n == 1 {
+					tc.dies(fs)
+				}
+			})
+			if err := tc.ask(m); err != nil {
+				t.Fatalf("err = %v, want the replacement to serve it", err)
+			}
+			if got := len(sessions()); got != 2 {
+				t.Errorf("launched %d sessions, want 2", got)
+			}
+			if m.retire(1, "browser connection lost", true) { // the watcher, late
+				t.Error("the crash watcher found the dead session still live")
+			}
+			requireCrashOnlyMetrics(t, m)
+			if mints, contexts := m.metrics.MintFailures.Load(), m.metrics.PlayerContextFailures.Load(); mints != 0 || contexts != 0 {
+				t.Errorf("mint_failures = %d, player_context_failures = %d, want 0 of both", mints, contexts)
+			}
+		})
+	}
+}
+
+// The same of a token whose every attempt failed.
+func TestMinterLogsWhyATokenWasRefused(t *testing.T) {
+	var logs bytes.Buffer
+	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
+	failures := []error{errors.New("eval: one"), errors.New("eval: two"), errors.New("eval: three")}
+	attempt := 0
+	m.launch = func(context.Context) (minterSession, error) {
+		return &fakeSession{mint: func(id string) (browser.MintResult, error) {
+			if id == "vd" { // the attestation pre-mint, not the request
+				return okMint(id)
+			}
+			attempt++
+			return browser.MintResult{}, failures[attempt-1]
+		}}, nil
+	}
+	if _, _, err := m.Mint(context.Background(), "player", "aaaaaaaaaaa"); !errors.Is(err, failures[2]) {
+		t.Fatalf("err = %v, want the last attempt's failure", err)
+	}
+	if got := warnings(logs.String(), "minter: refusing a token"); len(got) != 1 || !strings.Contains(got[0], "eval: three") {
+		t.Errorf("refusals logged = %q, want one with the last failure", got)
+	}
+	for _, failure := range failures {
+		if len(warnings(logs.String(), failure.Error())) == 0 {
+			t.Errorf("no warning names %q; log:\n%s", failure, logs.String())
+		}
+	}
+}
+
+// And of a session export whose cookies could not be read.
+func TestMinterLogsWhyASessionWasRefused(t *testing.T) {
+	var logs bytes.Buffer
+	m := NewMinter("v", browser.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, 0, 0)
+	failure := errors.New("cookies: no answer")
+	m.launch = func(context.Context) (minterSession, error) {
+		return &fakeSession{mint: okMint, cookiesErr: failure}, nil
+	}
+	if _, _, _, err := m.SessionSnapshot(context.Background()); !errors.Is(err, failure) {
+		t.Fatalf("err = %v, want the cookie failure", err)
+	}
+	if got := warnings(logs.String(), "minter: refusing session"); len(got) != 1 || !strings.Contains(got[0], failure.Error()) {
+		t.Errorf("refusals logged = %q, want one with the failure", got)
+	}
+}
+
+// A browser that dies under the replacement is a crash, as one that dies under
+// the session before it is, and not a failed attempt besides.
+func TestADeathOnTheReplacementCountsAsACrashAlone(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		ask      func(m *Minter) error
+		failures func(m *Minter) int64
+	}{
+		{"player_context_failures",
+			func(m *Minter) error { _, _, err := m.PlayerContext(ctx, "aaaaaaaaaaa"); return err },
+			func(m *Minter) int64 { return m.metrics.PlayerContextFailures.Load() }},
+		{"mint_failures",
+			func(m *Minter) error { _, _, err := m.Mint(ctx, "player", "aaaaaaaaaaa"); return err },
+			func(m *Minter) int64 { return m.metrics.MintFailures.Load() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newBareMinter(0, 0)
+			m.launch = func(context.Context) (minterSession, error) {
+				return &fakeSession{
+					mint: func(id string) (browser.MintResult, error) {
+						if id == "vd" { // the attestation pre-mint, not the request
+							return okMint(id)
+						}
+						crashUnder(m)
+						return browser.MintResult{}, errDeadPage
+					},
+					playerCtx: func(string) (browser.PlayerContext, error) {
+						crashUnder(m)
+						return browser.PlayerContext{}, errDeadPage
+					},
+				}, nil
+			}
+			if err := tc.ask(m); !errors.Is(err, errDeadPage) {
+				t.Fatalf("err = %v, want the dead page's", err)
+			}
+			if got := m.metrics.Crashes.Load(); got != 2 {
+				t.Errorf("crashes = %d, want 2: the session and its replacement", got)
+			}
+			if got := tc.failures(m); got != 0 {
+				t.Errorf("%s = %d, want 0", tc.name, got)
+			}
+		})
+	}
+}
+
+// A replacement session that cannot confirm the video refuses it as the first
+// session would have, and status2_rejections counts the request the same. One
+// that died during the confirm is a crash and counts as that alone.
+func TestMinterCountsAStatus2RefusalOnTheReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dies bool
+		want int64
+	}{
+		{"unconfirmed", false, 1},
+		{"died during the confirm", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m *Minter
+			m, sessions := newScriptedMinter(func(n int, fs *fakeSession) {
+				fs.playerCtx = func(string) (browser.PlayerContext, error) {
+					if n == 1 {
+						return browser.PlayerContext{}, errAttestation
+					}
+					if tc.dies {
+						crashUnder(m)
+					}
+					return browser.PlayerContext{}, fmt.Errorf("%w: budget expired", browser.ErrStatus2Unconfirmed)
+				}
+			})
+			if _, _, err := m.PlayerContext(context.Background(), "vid"); !errors.Is(err, browser.ErrStatus2Unconfirmed) {
+				t.Fatalf("err = %v, want ErrStatus2Unconfirmed", err)
+			}
+			if got := len(sessions()); got != 2 {
+				t.Fatalf("launched %d sessions, want 2: the refused one and its replacement", got)
+			}
+			if got := m.metrics.Status2Rejections.Load(); got != tc.want {
+				t.Errorf("status2_rejections = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -3143,10 +3399,11 @@ func TestPlayerContextProofCooldownRefusesWithoutReproving(t *testing.T) {
 
 // The cool-down warning logs once per window, not once per refused request: a
 // burst of repeated refusals against the same recorded failure must not flood
-// the log at warn level. Every refusal still counts toward unproven_rejections.
+// the log at warn level. The others log at debug, so each refusal has one line,
+// and every one still counts toward unproven_rejections.
 func TestProofCooldownWarnOncePerWindow(t *testing.T) {
 	var logs bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&logs, nil))
+	log := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	fs := &fakeSession{mint: okMint, establishErr: errors.New("full-length proof failed")}
 	m := NewMinter("v", browser.Options{Logger: log}, 0, 0)
 	m.launch = func(context.Context) (minterSession, error) { return fs, nil }
@@ -3166,8 +3423,12 @@ func TestProofCooldownWarnOncePerWindow(t *testing.T) {
 	if got := m.metrics.UnprovenRejections.Load(); got != 4 {
 		t.Errorf("unproven_rejections = %d, want 4 (every refusal counts)", got)
 	}
-	if got := strings.Count(logs.String(), "proof cool-down"); got != 1 {
-		t.Errorf("cool-down warning logged %d times across 4 refusals in the same window, want 1", got)
+	const line = "proof cool-down"
+	if got := len(warnings(logs.String(), line)); got != 1 {
+		t.Errorf("cool-down warning logged %d times across 3 refusals in the same window, want 1", got)
+	}
+	if got := strings.Count(logs.String(), line); got != 3 {
+		t.Errorf("%d lines for 3 refusals, want one each", got)
 	}
 }
 

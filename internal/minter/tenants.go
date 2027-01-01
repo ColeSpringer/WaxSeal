@@ -57,9 +57,9 @@ type Tenants struct {
 	streamingMaxAge time.Duration // forwarded to each tenant Minter; 0 disables
 	reportDebounce  time.Duration // forwarded to each tenant Minter; <=0 uses the default
 
-	// newSession creates an attested tenant session. Tests replace it to avoid
-	// launching a browser.
-	newSession func(ctx context.Context, videoID string) (minterSession, error)
+	// newSession creates an attested tenant session that logs to log. Tests
+	// replace it to avoid launching a browser.
+	newSession func(ctx context.Context, videoID string, log *slog.Logger) (minterSession, error)
 	// prober is the browser check behind BrowserHealth and the browser counters
 	// in the metrics views: the pool, or noPool when there is none. Like
 	// newSession it is set only before the registry serves, so it needs no lock;
@@ -115,8 +115,8 @@ func NewTenants(pool *browser.Pool, video string, keys map[string]string, opts b
 
 // poolSession is the default tenant session factory: a fresh isolated context,
 // attested.
-func (t *Tenants) poolSession(ctx context.Context, videoID string) (minterSession, error) {
-	s, err := t.pool.NewSession(ctx, videoID)
+func (t *Tenants) poolSession(ctx context.Context, videoID string, log *slog.Logger) (minterSession, error) {
+	s, err := t.pool.NewSession(ctx, videoID, log)
 	if err != nil {
 		return nil, err
 	}
@@ -158,25 +158,28 @@ func (t *Tenants) Minter(apiKey string) (*Minter, string, error) {
 		// closed and not registered: shutdown already tore down every registered
 		// Minter and will not run again, so registering this one would leak it and
 		// count a tenant in /metrics that the daemon never ran.
-		m := t.newMinter()
+		m := t.newMinter(label)
 		m.Close() // Close owns the terminal flag; there is no session to tear down.
 		return m, label, nil
 	}
-	m := t.newMinter()
+	m := t.newMinter(label)
 	t.minters[label] = m
 	t.mu.Unlock()
 	t.log.Info("tenants: tenant minter created", "tenant", label)
 	return m, label, nil
 }
 
-// newMinter builds a tenant Minter that launches through this registry. Every
-// tenant Minter is built here, including the one a post-Close request is handed,
-// so none keeps NewMinter's default launcher, which would start a second
-// Chromium outside the pool.
-func (t *Tenants) newMinter() *Minter {
-	m := NewMinter(t.video, t.opts, t.streamingMaxAge, t.reportDebounce)
+// newMinter builds label's Minter. It launches through this registry, and it
+// and its sessions name the tenant on every line they log. Every tenant Minter
+// is built here, including the one a post-Close request is handed, so none
+// keeps NewMinter's default launcher, which would start a second Chromium
+// outside the pool.
+func (t *Tenants) newMinter(label string) *Minter {
+	opts := t.opts
+	opts.Logger = t.log.With("tenant", label)
+	m := NewMinter(t.video, opts, t.streamingMaxAge, t.reportDebounce)
 	m.launch = func(ctx context.Context) (minterSession, error) {
-		return t.newSession(ctx, t.video)
+		return t.newSession(ctx, t.video, opts.Logger)
 	}
 	return m
 }

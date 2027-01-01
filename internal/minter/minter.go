@@ -122,10 +122,10 @@ type Minter struct {
 	// (see gradeContext). It outlives the session, like refusedStreak, and
 	// only a served context clears it. Guarded by mu.
 	contextFailStreak int
-	// contextAttemptFailed says an attempt of the context request holding the
-	// page failed while its caller was still there (see countContextFailure).
-	// Guarded by mintMu.
-	contextAttemptFailed bool
+	// contextAttemptErr is the newest failed attempt of the context request
+	// holding the page, among those that failed while its caller was still
+	// there (see countContextFailure). Guarded by mintMu.
+	contextAttemptErr error
 
 	// What the idle timeout measures (see holdPage, closeIdle), guarded by mu.
 	// lastUsedAt is when a request that took the browser last released the
@@ -168,6 +168,7 @@ type minterSession interface {
 	BrowserCookies(ctx context.Context) ([]*http.Cookie, error)
 	Established() bool
 	LastProof() (browser.FullLengthProbe, time.Time)
+	Disconnected() bool
 	Close()
 }
 
@@ -568,10 +569,11 @@ func (m *Minter) prove(ctx context.Context, sess minterSession, gen uint64, what
 			line = "minter: refusing " + what + "; session is in a bot-check cool-down"
 			refusal = &RetryAfterError{Err: cause, After: remaining}
 		}
+		level := slog.LevelDebug
 		if warnCooldown {
-			m.log.Warn(line, "what", what, "gen", gen, "remaining", remaining)
+			level = slog.LevelWarn
 		}
-		m.log.Debug(line, "what", what, "gen", gen, "remaining", remaining)
+		m.log.Log(ctx, level, line, "what", what, "gen", gen, "remaining", remaining)
 		m.metrics.UnprovenRejections.Add(1)
 		return sess, gen, refusal
 	}
@@ -1192,7 +1194,12 @@ func (m *Minter) runLaunch(la *launchAttempt) {
 			err = &RetryAfterError{Err: err, After: window}
 		case poolWait > 0:
 			// Pass the pool's remaining backoff on as the caller's wait.
+			m.log.Debug("minter: session launch refused", "err", err)
 			err = &RetryAfterError{Err: err, After: poolWait}
+		case errors.Is(err, browser.ErrConnClosed):
+			// Ungraded, but no less a failed launch. The pool's backoff bounds
+			// how often this logs.
+			m.log.Warn("minter: session launch failed; the browser died under it", "err", err)
 		default:
 			m.log.Debug("minter: session launch did not reach a verdict; no cool-down", "err", err)
 		}
@@ -1624,9 +1631,10 @@ func (m *Minter) mint(ctx context.Context, scope, binding string, fresh bool) (r
 			if r, ok := m.cacheGet(key); ok {
 				m.metrics.CacheHits.Add(1)
 				// Warn for the launch that failed, not for each request its
-				// cool-down then refuses at once: that is the request rate.
+				// cool-down or the pool's backoff then refuses at once: that is
+				// the request rate.
 				level := slog.LevelWarn
-				if errors.Is(err, ErrLaunchCooldown) {
+				if _, backoff := errors.AsType[*browser.RelaunchBackoffError](err); backoff || errors.Is(err, ErrLaunchCooldown) {
 					level = slog.LevelDebug
 				}
 				m.log.Log(ctx, level, "minter: serving a cached token from the aged generation; its replacement could not be launched", "err", err)
@@ -1648,7 +1656,9 @@ func (m *Minter) mint(ctx context.Context, scope, binding string, fresh bool) (r
 	// pre-mint counts as a hit alone and a failed launch only under
 	// launch_failures.
 	m.metrics.CacheMisses.Add(1)
-	res, err = sess.Mint(ctx, binding)
+	if res, err = sess.Mint(ctx, binding); err != nil {
+		m.retireLost(sess, gen)
+	}
 	// level 1: a live session's transient failure, one in-place retry, no
 	// re-attest. A canceled or timed-out caller and a browser that died under
 	// the request skip it. The block below returns the context error without
@@ -1671,7 +1681,7 @@ func (m *Minter) mint(ctx context.Context, scope, binding string, fresh bool) (r
 			m.metrics.MintFailures.Add(1)
 			// Only a retire that closed gen escalates (see Escalations). With
 			// mintMu held, only Close or the crash watcher can retire gen first.
-			if m.retire(gen, "mint failed twice; relaunching", false) {
+			if m.retire(gen, "mint failed twice; relaunching: "+err.Error(), false) {
 				m.metrics.Escalations.Add(1)
 			}
 		}
@@ -1740,7 +1750,11 @@ func (m *Minter) mintOnReplacement(ctx context.Context, binding string) (browser
 		if ctx.Err() != nil {
 			return browser.MintResult{}, 0, ctx.Err()
 		}
-		m.metrics.MintFailures.Add(1)
+		// A death is a crash, counted as one (see sessionDied).
+		if !m.sessionDied(sess, gen, "mint", err) {
+			m.metrics.MintFailures.Add(1)
+		}
+		m.log.Warn("minter: refusing a token; its last attempt failed", "gen", gen, "err", err)
 		return browser.MintResult{}, 0, fmt.Errorf("waxseal: on a relaunched session: %w", err)
 	}
 	return res, gen, nil
@@ -1773,36 +1787,43 @@ func (m *Minter) knownUnplayable(videoID string) error {
 // playerContextHeld is PlayerContext past the negative cache. The caller holds
 // the page.
 func (m *Minter) playerContextHeld(ctx context.Context, videoID string) (browser.PlayerContext, uint64, error) {
-	m.contextAttemptFailed = false
+	m.contextAttemptErr = nil
 	pc, gen, err := m.playerContextLadder(ctx, videoID)
-	m.gradeContext(ctx, err, m.contextAttemptFailed)
+	if m.gradeContext(ctx, err, m.contextAttemptErr) {
+		m.log.Warn("minter: player-context request ended before another attempt could serve it",
+			"gen", gen, "video_id", videoID, "ended", ctx.Err(), "err", m.contextAttemptErr)
+	}
 	return pc, gen, err
 }
 
 // gradeContext keeps the run of requests refused a context (see
 // contextFailStreak). A video's own verdict says nothing of the session, and
 // neither does a caller who left, unless an attempt had already failed on its
-// own (attemptFailed): a refusal slow enough to outlast its caller still
-// counts. The rest neither add to the run nor end it.
-func (m *Minter) gradeContext(ctx context.Context, err error, attemptFailed bool) {
+// own (attemptErr): a refusal slow enough to outlast its caller still counts.
+// The rest neither add to the run nor end it. cutShort reports a request that
+// counted though its caller left or its time ran out.
+func (m *Minter) gradeContext(ctx context.Context, err, attemptErr error) (cutShort bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
 	case err == nil:
 		m.contextFailStreak = 0
 	case errors.Is(err, browser.ErrUnplayable):
-	case ctx.Err() != nil && !attemptFailed:
-	default:
+	case ctx.Err() == nil:
 		m.contextFailStreak++
+	case attemptErr != nil:
+		m.contextFailStreak++
+		return true
 	}
+	return false
 }
 
 // countContextFailure counts one failed attempt at a context whose caller is
-// still there, and marks the request refused on its own for gradeContext. The
-// caller holds the page.
-func (m *Minter) countContextFailure() {
+// still there, and keeps its failure for gradeContext. The caller holds the
+// page.
+func (m *Minter) countContextFailure(err error) {
 	m.metrics.PlayerContextFailures.Add(1)
-	m.contextAttemptFailed = true
+	m.contextAttemptErr = err
 }
 
 // playerContextLadder serves videoID's context from the live session, with the
@@ -1871,7 +1892,7 @@ func (m *Minter) playerContextLadder(ctx context.Context, videoID string) (brows
 	// under load tends to make it worse. playerContextStop already counted each
 	// attempt.
 	if errors.Is(err, browser.ErrStatus2Unconfirmed) {
-		m.metrics.Status2Rejections.Add(1)
+		m.refuseContext(sess, gen, videoID, err)
 		return browser.PlayerContext{}, gen, err
 	}
 
@@ -1880,11 +1901,12 @@ func (m *Minter) playerContextLadder(ctx context.Context, videoID string) (brows
 	// data. Return it without relaunching or negative-caching; the next request
 	// can retry. playerContextStop already counted each attempt.
 	if errors.Is(err, browser.ErrIncompleteContext) {
+		m.refuseContext(sess, gen, videoID, err)
 		return browser.PlayerContext{}, gen, err
 	}
 
 	// level 2: relaunch and re-attest on a fresh session (see Escalations).
-	if m.retire(gen, "player-context failed twice; relaunching", false) {
+	if m.retire(gen, "player-context failed twice; relaunching: "+err.Error(), false) {
 		m.metrics.Escalations.Add(1)
 	}
 	return m.playerContextOnReplacement(ctx, videoID)
@@ -1896,7 +1918,7 @@ func (m *Minter) playerContextLadder(ctx context.Context, videoID string) (brows
 // window whose relaunch is spent refuses with the cool-down instead. The video
 // is never negative-cached; nothing is wrong with it.
 func (m *Minter) playerContextBotChecked(ctx context.Context, videoID string, gen uint64, err error) (browser.PlayerContext, uint64, error) {
-	m.countContextFailure()
+	m.countContextFailure(err)
 	if !m.recordBotCheck(gen, err, true) {
 		m.log.Warn("minter: refusing player-context; hit a bot check with no relaunch to spend",
 			"gen", gen, "video_id", videoID, "err", err)
@@ -1941,7 +1963,10 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 		if ctx.Err() != nil {
 			return browser.PlayerContext{}, gen, ctx.Err()
 		}
-		m.countContextFailure()
+		// A death is a crash, counted as one (see sessionDied).
+		if !m.sessionDied(sess, gen, "player-context", err) {
+			m.countContextFailure(err)
+		}
 		if errors.Is(err, browser.ErrUnplayable) {
 			m.recordUnplayable(videoID, err)
 			return browser.PlayerContext{}, gen, err
@@ -1960,9 +1985,21 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 				"gen", gen, "video_id", videoID, "err", err)
 			return browser.PlayerContext{}, gen, botCheckRefusal(err)
 		}
+		m.refuseContext(sess, gen, videoID, err)
 		return browser.PlayerContext{}, gen, fmt.Errorf("waxseal: on a relaunched session: %w", err)
 	}
 	return m.playerContextServed(videoID, pc, gen)
+}
+
+// refuseContext books a request refused on its last attempt's failure. Without
+// its warning the log shows attempts failing and no request refused. A page
+// that died during the confirm can read as unconfirmed too (see
+// playerContextDied), and is a crash, already counted as one.
+func (m *Minter) refuseContext(sess minterSession, gen uint64, videoID string, err error) {
+	if errors.Is(err, browser.ErrStatus2Unconfirmed) && !m.isSuperseded(sess, gen) {
+		m.metrics.Status2Rejections.Add(1)
+	}
+	m.log.Warn("minter: refusing player-context; its last attempt failed", "gen", gen, "video_id", videoID, "err", err)
 }
 
 // playerContextRefused answers a context YouTube refused on a session that had
@@ -1972,7 +2009,7 @@ func (m *Minter) playerContextOnProven(ctx context.Context, sess minterSession, 
 // stands: reroll retires the session before it answers the context.
 func (m *Minter) playerContextRefused(ctx context.Context, videoID string, gen uint64, err error) (browser.PlayerContext, uint64, error) {
 	if ctx.Err() == nil {
-		m.countContextFailure()
+		m.countContextFailure(err)
 	}
 	sess, gen, err := m.reroll(ctx, gen, "player-context", err)
 	if err != nil {
@@ -2031,7 +2068,7 @@ func (m *Minter) playerContextStop(ctx context.Context, videoID string, err erro
 	if ctx.Err() != nil {
 		return true
 	}
-	m.countContextFailure()
+	m.countContextFailure(err)
 	if errors.Is(err, browser.ErrUnplayable) {
 		m.recordUnplayable(videoID, err)
 		return true
@@ -2273,11 +2310,13 @@ func (m *Minter) SessionSnapshot(ctx context.Context) (browser.Identity, []*http
 		}
 		cookies, err := sess.BrowserCookies(ctx)
 		if err != nil {
-			// Retry once on the replacement, whatever took the session away;
-			// sessionDied runs first so a browser death is logged.
-			if !replaced && ctx.Err() == nil &&
-				(m.sessionDied(sess, gen, "session", err) || m.isSuperseded(sess, gen)) {
-				continue
+			if ctx.Err() == nil {
+				// Retry once on the replacement, whatever took the session away;
+				// sessionDied runs first so a browser death is logged.
+				if !replaced && (m.sessionDied(sess, gen, "session", err) || m.isSuperseded(sess, gen)) {
+					continue
+				}
+				m.log.Warn("minter: refusing session; its cookies could not be read", "gen", gen, "err", err)
 			}
 			return browser.Identity{}, nil, 0, err
 		}
@@ -2363,6 +2402,16 @@ func (m *Minter) isSuperseded(sess minterSession, gen uint64) bool {
 	return m.sess != sess || m.gen != gen
 }
 
+// retireLost retires sess as a crash if the connection to its browser is gone.
+// The loss fails the request on the page and wakes the crash watcher at the same
+// moment, so the request can know of it first. The second of the two finds the
+// generation already gone.
+func (m *Minter) retireLost(sess minterSession, gen uint64) {
+	if sess.Disconnected() {
+		m.retire(gen, "browser connection lost", true)
+	}
+}
+
 // sessionDied reports whether sess was retired out from under the request that
 // holds it because the browser died, and logs the event. err then describes a
 // dead page, not anything the ladders grade, and the retirement already counted
@@ -2371,6 +2420,7 @@ func (m *Minter) isSuperseded(sess minterSession, gen uint64) bool {
 // from which locks the retirer held: a deliberate teardown taken for a death
 // would drop a real failure from the counters and hand out a free relaunch.
 func (m *Minter) sessionDied(sess minterSession, gen uint64, what string, err error) bool {
+	m.retireLost(sess, gen)
 	m.mu.Lock()
 	superseded := m.sess != sess || m.gen != gen
 	died := superseded && (m.retiredGen != gen || m.retiredCrash)

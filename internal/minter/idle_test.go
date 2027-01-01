@@ -3,6 +3,7 @@ package minter
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -357,7 +358,7 @@ func TestTenantsCloseIdleKeepsTheBrowserUnderALongRequest(t *testing.T) {
 	tn, prober := idleTenants(t, nil)
 	entered, release := make(chan struct{}), make(chan struct{})
 	var mints atomic.Int64
-	tn.newSession = func(context.Context, string) (minterSession, error) {
+	tn.newSession = func(context.Context, string, *slog.Logger) (minterSession, error) {
 		return &fakeSession{mint: func(id string) (browser.MintResult, error) {
 			if mints.Add(1) == 2 {
 				close(entered)

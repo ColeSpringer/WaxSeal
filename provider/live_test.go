@@ -51,7 +51,8 @@ func TestFailedLaunchPingHTTP(t *testing.T) {
 	// the launch and is refused inside the cool-down its failure opened, which
 	// docs/api.md puts at 15 seconds for a first failure.
 	const firstCooldown = 15 * time.Second
-	_, err := client.New(base).Session(ctx)
+	c := client.New(base)
+	_, err := c.Session(ctx)
 	refusal, ok := errors.AsType[*client.APIError](err)
 	if !ok {
 		t.Fatalf("session = %v, want the daemon's refusal", err)
@@ -62,6 +63,10 @@ func TestFailedLaunchPingHTTP(t *testing.T) {
 	}
 	if refusal.RetryAfter <= 0 || refusal.RetryAfter > firstCooldown {
 		t.Fatalf("session refusal states a wait of %v, want one inside the first cool-down of %v", refusal.RetryAfter, firstCooldown)
+	}
+	// A video asked for inside the cool-down is refused with it.
+	if _, err := c.PlayerContext(ctx, "aqz-KE-bpKQ"); err == nil {
+		t.Fatal("player-context succeeded offline; the wrapper is not in effect")
 	}
 
 	health, err := waxtap.PingSidecar(ctx, base)
@@ -77,6 +82,9 @@ func TestFailedLaunchPingHTTP(t *testing.T) {
 	// No session got as far as YouTube's verdict, so none was refused.
 	if health.AttestationRefusals != 0 {
 		t.Errorf("AttestationRefusals = %d, want 0: a failed launch is not a refused session", health.AttestationRefusals)
+	}
+	if health.ContextFailures != 1 {
+		t.Errorf("ContextFailures = %d, want 1: the refused video, and not the refused session export", health.ContextFailures)
 	}
 	if health.RetryAfter <= 0 || health.RetryAfter > refusal.RetryAfter {
 		t.Errorf("RetryAfter = %v, want what is left of the refusal's %v", health.RetryAfter, refusal.RetryAfter)

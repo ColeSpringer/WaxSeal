@@ -1,9 +1,11 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,6 +114,29 @@ func TestPoolRelaunchBackoffAfterFailure(t *testing.T) {
 	}
 	if !strings.Contains(be.Error(), "backing off") {
 		t.Errorf("error text = %q, want it to name the backoff", be.Error())
+	}
+}
+
+// In a crash loop every session request finds the browser gone, and the backoff
+// refuses each at once. Only the relaunch that ran is worth a warning.
+func TestPoolLogsOnlyTheRelaunchThatRan(t *testing.T) {
+	var logs bytes.Buffer
+	first := &browserInstance{}
+	p := &Pool{opts: withDefaults(Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))}), cur: first}
+	p.newInstance = func() (*browserInstance, error) { return &browserInstance{}, nil }
+
+	second, err := p.relaunchLost(context.Background(), first, connClosed())
+	if err != nil {
+		t.Fatalf("first relaunch: %v", err)
+	}
+	for range 3 { // and it dies as well
+		_, err := p.relaunchLost(context.Background(), second, connClosed())
+		if _, ok := errors.AsType[*RelaunchBackoffError](err); !ok {
+			t.Fatalf("err = %v, want the backoff's refusal", err)
+		}
+	}
+	if got := strings.Count(logs.String(), "level=WARN"); got != 1 {
+		t.Errorf("%d warnings for one relaunch and three refusals, want 1; log:\n%s", got, logs.String())
 	}
 }
 

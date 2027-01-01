@@ -886,6 +886,7 @@ func (s *Server) writeCtxErr(w http.ResponseWriter, r *http.Request, ctx context
 		return true
 	}
 	if ctx.Err() != nil {
+		s.log.Warn("request timed out", "tenant", label, "path", r.URL.Path, "budget", requestProcessTimeout)
 		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, "request timed out")
 		return true
 	}

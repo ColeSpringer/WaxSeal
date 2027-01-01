@@ -94,6 +94,18 @@ func (p *Page) CollectGarbage() error {
 	return p.conn.call(p.ctx, p.sessionID, "HeapProfiler.collectGarbage", nil, nil)
 }
 
+// Disconnected reports whether the connection to the page's browser is gone. It
+// is already true when a call fails for that reason. A page that crashed in a
+// browser still running is WaitCrash's to report.
+func (p *Page) Disconnected() bool {
+	select {
+	case <-p.conn.Done():
+		return true
+	default:
+		return false
+	}
+}
+
 // WaitCrash enables the Inspector domain and blocks until the page's target
 // crashes or detaches, the connection is lost, or ctx is done; ctx also bounds
 // the enable call. It returns a diagnostic reason, or "" when ctx is done.

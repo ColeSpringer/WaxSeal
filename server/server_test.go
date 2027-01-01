@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -1010,7 +1011,8 @@ func (f *fakePlayerSession) BrowserCookies(context.Context) ([]*http.Cookie, err
 	}
 	return []*http.Cookie{{Name: "VISITOR_INFO1_LIVE", Value: "abc"}}, nil
 }
-func (f *fakePlayerSession) Established() bool { return f.established }
+func (f *fakePlayerSession) Established() bool  { return f.established }
+func (f *fakePlayerSession) Disconnected() bool { return false }
 func (f *fakePlayerSession) LastProof() (browser.FullLengthProbe, time.Time) {
 	return browser.FullLengthProbe{}, time.Time{}
 }
@@ -2478,12 +2480,17 @@ func TestGetPotServerTimeoutMaps504(t *testing.T) {
 	shortRequestTimeout(t, 20*time.Millisecond)
 	sess := &fakePlayerSession{abrURL: "https://r/ok", vd: "vd", mintBlocks: true}
 	s := liveServer(t, map[string]string{"K": "alice"}, map[string]*fakePlayerSession{"K": sess})
+	var logs bytes.Buffer
+	s.log = slog.New(slog.NewTextHandler(&logs, nil))
 	r := httptest.NewRequest(http.MethodPost, "/get_pot", strings.NewReader(`{"content_binding":"aqz-KE-bpKQ"}`))
 	r.Header.Set("X-API-Key", "K")
 	w := httptest.NewRecorder()
 	s.routes().ServeHTTP(w, r)
 	if w.Code != http.StatusGatewayTimeout {
 		t.Fatalf("status = %d, want 504", w.Code)
+	}
+	if got := logs.String(); !strings.Contains(got, `level=WARN msg="request timed out" tenant=alice path=/get_pot`) {
+		t.Errorf("log = %q, want a warning for the timed-out request: nothing else says it was refused", got)
 	}
 	if got := decodeCode(t, w.Body.Bytes()); got != CodeTimeout {
 		t.Errorf("code = %q, want %q", got, CodeTimeout)
